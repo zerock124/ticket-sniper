@@ -49,6 +49,9 @@
   --ticketplus-color:  #00b6a8;
   --ticketplus-bg:     rgba(0, 182, 168, 0.12);
   --ticketplus-border: rgba(0, 182, 168, 0.3);
+  --kham-color:  #8e44ad;
+  --kham-bg:     rgba(142, 68, 173, 0.12);
+  --kham-border: rgba(142, 68, 173, 0.3);
   --amber:   #ffb300;
   --blue:    #42a5f5;
   --blue-bg: rgba(66, 165, 245, 0.12);
@@ -127,6 +130,9 @@
   --ticketplus-color:  #00847a;
   --ticketplus-bg:     rgba(0, 132, 122, 0.1);
   --ticketplus-border: rgba(0, 132, 122, 0.32);
+  --kham-color:  #6c3483;
+  --kham-bg:     rgba(108, 52, 131, 0.1);
+  --kham-border: rgba(108, 52, 131, 0.32);
   --amber: #a86200;
 }
 
@@ -442,6 +448,11 @@ input:disabled + .slider { opacity: 0.45; cursor: not-allowed; }
 .platform-card[data-platform="ticketplus"] .platform-icon {
   background: var(--ticketplus-color);
   box-shadow: 0 0 6px rgba(0, 182, 168, 0.4);
+}
+
+.platform-card[data-platform="kham"] .platform-icon {
+  background: var(--kham-color);
+  box-shadow: 0 0 6px rgba(142, 68, 173, 0.4);
 }
 
 .platform-card[data-platform="inline"] .platform-icon {

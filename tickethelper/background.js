@@ -14,6 +14,8 @@ const TIXCRAFT_PATTERN = /^https:\/\/([a-z0-9-]+\.)?tixcraft\.com\//;
 const INLINE_PATTERN = /^https:\/\/([a-z0-9-]+\.)?inline\.app\//;
 const MOMOSHOP_PATTERN = /^https:\/\/(www|cart)\.momoshop\.com\.tw\//;
 const TICKETPLUS_PATTERN = /^https:\/\/([a-z0-9-]+\.)?ticketplus\.com\.tw\//;
+// 寬宏（kham.com.tw）與年代（ticket.com.tw）；不會誤中 ticketplus.com.tw
+const KHAM_PATTERN = /^https:\/\/([a-z0-9-]+\.)?(kham|ticket)\.com\.tw\//;
 
 /**
  * 平台重新注入規則設定
@@ -99,6 +101,35 @@ const PLATFORM_REINJECTION_RULES = [
       areaFallback: cfg.areaFallback ?? "refresh",
       targetUrl: cfg.targetUrl ?? "",
       // 開賣排程時間（絕對毫秒時間戳），頁面重整後仍要繼續倒數
+      scheduledStartAt: cfg.scheduledStartAt ?? 0,
+    }),
+  },
+  {
+    key: "kham",
+    pattern: KHAM_PATTERN,
+    status: "loading",                               // 與 TicketPlus 相同，讓 MAIN world 的 alert override 盡早落地
+    runningKey: "kham_isRunning",
+    configKey: "kham_runningConfig",
+    injectDelayMs: 200,
+    preScripts: [{ files: ["kham/kham-alert-override.js"], world: "MAIN" }],
+    scripts: ["shared.js", "kham/kham-content.js"],
+    buildStartPayload: (cfg) => ({
+      action: "START",
+      buyCount: cfg.buyCount,
+      dateAutoSelect: cfg.dateAutoSelect !== false,
+      chooseDate: normalizeKeywordInput(cfg.chooseDate),
+      dateMode: cfg.dateMode ?? "random",
+      areaAutoSelect: cfg.areaAutoSelect !== false,
+      chooseArea: normalizeKeywordInput(cfg.chooseArea),
+      areaMode: cfg.areaMode ?? "random",
+      excludeArea: normalizeKeywordInput(cfg.excludeArea),
+      autoReloadComingSoon: cfg.autoReloadComingSoon !== false,
+      disableAdjacentSeat: cfg.disableAdjacentSeat === true,
+      reloadDelay: cfg.reloadDelay ?? 0.1,
+      dateFallback: cfg.dateFallback ?? "refresh",
+      areaFallback: cfg.areaFallback ?? "refresh",
+      targetUrl: cfg.targetUrl ?? "",
+      ocrApiUrl: cfg.ocrApiUrl ?? "http://localhost:5511/ocr",
       scheduledStartAt: cfg.scheduledStartAt ?? 0,
     }),
   },

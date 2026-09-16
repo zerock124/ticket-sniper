@@ -15,7 +15,7 @@
         <div class="header">
             <span class="logo">🎫</span>
             <h1>搶票助手 Pro</h1>
-            <span class="header-sub">KKTIX &amp; Tixcraft &amp; TicketPlus &amp; Inline &amp; momo</span>
+            <span class="header-sub">KKTIX &amp; Tixcraft &amp; TicketPlus &amp; 寬宏 &amp; Inline &amp; momo</span>
             <button id="themeToggleBtn" class="theme-toggle-btn" type="button">亮色</button>
         </div>
 
@@ -55,6 +55,13 @@
                 <span class="platform-card-main">
                     <span class="platform-card-title">TicketPlus</span>
                     <span class="platform-card-desc">場次、票區、張數、密碼驗證</span>
+                </span>
+            </button>
+            <button class="platform-card" data-platform="kham">
+                <span class="platform-icon"></span>
+                <span class="platform-card-main">
+                    <span class="platform-card-title">寬宏 / 年代</span>
+                    <span class="platform-card-desc">場次、區域、張數、OCR 驗證碼</span>
                 </span>
             </button>
             <button class="platform-card" data-platform="inline">
@@ -553,6 +560,208 @@
         </div><!-- /workspace-ticketplus -->
 
 
+        <!-- ═══════════════════════════════════════════ -->
+        <!--  寬宏 / 年代 面板                            -->
+        <!-- ═══════════════════════════════════════════ -->
+        <div id="workspace-kham" class="platform-workspace" data-platform="kham">
+            <div class="workspace-header">
+                <button type="button" class="workspace-back">← 平台選擇</button>
+                <div>
+                    <div class="workspace-title">寬宏 / 年代 工作台</div>
+                    <div class="workspace-subtitle">kham.com.tw、ticket.com.tw 場次、區域、張數與驗證碼流程</div>
+                </div>
+            </div>
+
+            <div id="kham-tab-basic" class="tab-panel active">
+
+                <!-- 步驟 1：購買數量 -->
+                <div class="section">
+                    <label class="label label-required" for="kham-buyCount">
+                        <span class="step-number">1️⃣</span>購買數量 <span class="required-mark">*</span>
+                    </label>
+                    <input type="number" id="kham-buyCount" class="input" min="1" max="10" value="2"
+                        placeholder="輸入購買數量" />
+                    <div class="hint">對應 chrome_tixcraft.py 的 ticket_number</div>
+                </div>
+
+                <!-- 步驟 2：場次關鍵字 -->
+                <div class="section">
+                    <label class="label" for="kham-chooseDate">
+                        <span class="step-number">2️⃣</span>場次關鍵字
+                    </label>
+                    <input type="text" id="kham-chooseDate" class="input" placeholder="例如：2026/10/08" />
+                    <div class="hint">多個關鍵字以半形逗號分隔，依序優先比對；單一關鍵字內以半形空白分隔代表必須全部命中</div>
+                </div>
+
+                <div class="section">
+                    <label class="label" for="kham-dateMode">場次選取模式</label>
+                    <select id="kham-dateMode" class="input">
+                        <option value="random">隨機挑選</option>
+                        <option value="from top to bottom">由上而下</option>
+                        <option value="from bottom to top">由下而上</option>
+                        <option value="center">置中</option>
+                    </select>
+                </div>
+
+                <!-- 步驟 3：區域關鍵字 -->
+                <div class="section">
+                    <label class="label" for="kham-chooseArea">
+                        <span class="step-number">3️⃣</span>區域關鍵字
+                    </label>
+                    <input type="text" id="kham-chooseArea" class="input" placeholder="例如：搖滾區, 2800" />
+                    <div class="hint">多個關鍵字以半形逗號分隔，依序優先比對；單一關鍵字內以半形空白分隔代表必須全部命中</div>
+                </div>
+
+                <div class="section">
+                    <label class="label" for="kham-areaMode">區域選取模式</label>
+                    <select id="kham-areaMode" class="input">
+                        <option value="random">隨機挑選</option>
+                        <option value="from top to bottom">由上而下</option>
+                        <option value="from bottom to top">由下而上</option>
+                        <option value="center">置中</option>
+                    </select>
+                </div>
+
+                <!-- 步驟 4：開賣時間排程 -->
+                <div class="section">
+                    <label class="label" for="kham-saleTime">
+                        <span class="step-number">4️⃣</span>開賣時間（選填）
+                    </label>
+                    <input type="datetime-local" id="kham-saleTime" class="input" step="1" />
+                    <div class="hint">填寫後按「開始搶票」不會馬上執行，而是倒數到時間才自動啟動；留空代表立即執行</div>
+                </div>
+
+                <div class="section">
+                    <label class="label" for="kham-saleLeadSeconds">提前啟動秒數</label>
+                    <input type="number" id="kham-saleLeadSeconds" class="input" min="0" max="600" step="0.1"
+                        value="3" placeholder="例如：3" />
+                    <div class="hint" id="kham-scheduleHint">未設定開賣時間，按下「開始搶票」會立即執行</div>
+                </div>
+
+                <!-- 進階設定（選填） -->
+                <details class="advanced-section">
+                    <summary class="advanced-summary">⚙️ 進階設定（選填）</summary>
+                    <div class="advanced-content">
+                        <div class="section">
+                            <label class="label" for="kham-targetUrl">目標網址</label>
+                            <input type="text" id="kham-targetUrl" class="input"
+                                placeholder="例如：https://kham.com.tw/application/UTK02/UTK0201_.aspx?PRODUCT_ID=..." />
+                            <div class="hint">停留在網站首頁時自動跳轉至此網址</div>
+                        </div>
+
+                        <div class="section">
+                            <label class="label" for="kham-excludeArea">排除關鍵字</label>
+                            <input type="text" id="kham-excludeArea" class="input"
+                                placeholder="例如：輪椅, 身障, 視線不完整" />
+                            <div class="hint">場次與區域都會套用；含有這些關鍵字的項目將被略過，清空代表不排除</div>
+                        </div>
+
+                        <div class="section">
+                            <label class="label" for="kham-ocrApiUrlSelect">
+                                OCR API 網址 <span class="hint">（本機驗證碼辨識服務）</span>
+                            </label>
+                            <select id="kham-ocrApiUrlSelect" class="input">
+                                <option value="http://localhost:5511/ocr" selected>本機（localhost）</option>
+                                <option value="__custom__">自行輸入</option>
+                            </select>
+                            <input type="text" id="kham-ocrApiUrlCustom" class="input"
+                                placeholder="http://localhost:5511/ocr" style="display:none; margin-top:4px;" />
+                            <div class="hint">啟動方式：<code>python ocr_server.py</code></div>
+                        </div>
+
+                        <div class="section">
+                            <label class="label" for="kham-dateAutoSelect">場次自動選擇</label>
+                            <select id="kham-dateAutoSelect" class="input">
+                                <option value="true">啟用</option>
+                                <option value="false">停用</option>
+                            </select>
+                            <div class="hint">對應 date_auto_select.enable</div>
+                        </div>
+
+                        <div class="section">
+                            <label class="label" for="kham-areaAutoSelect">區域自動選擇</label>
+                            <select id="kham-areaAutoSelect" class="input">
+                                <option value="true">啟用</option>
+                                <option value="false">停用</option>
+                            </select>
+                            <div class="hint">對應 area_auto_select.enable；停用時購票頁不會自動配位與送出</div>
+                        </div>
+
+                        <div class="section">
+                            <label class="label" for="kham-autoReloadComingSoon">自動重整未開賣頁面</label>
+                            <select id="kham-autoReloadComingSoon" class="input">
+                                <option value="true">啟用</option>
+                                <option value="false">停用</option>
+                            </select>
+                            <div class="hint">對應 tixcraft.auto_reload_coming_soon_page</div>
+                        </div>
+
+                        <div class="section">
+                            <label class="label" for="kham-disableAdjacentSeat">允許非連續座位</label>
+                            <select id="kham-disableAdjacentSeat" class="input">
+                                <option value="false">停用</option>
+                                <option value="true">啟用</option>
+                            </select>
+                            <div class="hint">對應 advanced.disable_adjacent_seat，自動勾選「不連號」選項</div>
+                        </div>
+
+                        <div class="section">
+                            <label class="label">找不到符合場次時</label>
+                            <select id="kham-dateFallback" class="input">
+                                <option value="refresh">重新整理頁面</option>
+                                <option value="select_first">選取可購買場次</option>
+                            </select>
+                        </div>
+
+                        <div class="section">
+                            <label class="label">找不到符合區域時</label>
+                            <select id="kham-areaFallback" class="input">
+                                <option value="refresh">重新整理頁面</option>
+                                <option value="select_first">選取可購買區域</option>
+                            </select>
+                        </div>
+
+                        <div class="section">
+                            <label class="label" for="kham-reloadDelay">重整延遲（秒）</label>
+                            <input type="number" id="kham-reloadDelay" class="input" min="0" max="60" step="0.1"
+                                value="0.1" placeholder="例如：0.1" />
+                            <div class="hint">對應 advanced.auto_reload_page_interval</div>
+                        </div>
+                    </div>
+                </details>
+
+                <button id="kham-saveBtn" class="btn btn-save">💾 儲存設定</button>
+
+                <!-- 主狀態列 -->
+                <div class="status-bar" id="kham-statusBar">
+                    <span class="status-dot idle" id="kham-statusDot"></span>
+                    <span id="kham-statusText">待命中</span>
+                </div>
+
+                <!-- OCR Server 狀態 -->
+                <div class="ocr-status-row">
+                    <span class="ocr-dot" id="kham-ocrDot"></span>
+                    <span class="ocr-label" id="kham-ocrLabel">OCR Server：檢查中...</span>
+                    <button id="kham-checkOcrBtn" class="btn btn-ocr-check">🔄</button>
+                </div>
+
+                <!-- 控制按鈕 -->
+                <div class="button-group">
+                    <button id="kham-startBtn" class="btn btn-start">▶ 開始搶票</button>
+                    <button id="kham-stopBtn" class="btn btn-stop" disabled>⏹ 停止</button>
+                </div>
+
+                <!-- 執行紀錄 -->
+                <div class="log-header">
+                    <label class="label">執行紀錄</label>
+                    <button id="kham-clearLogBtn" class="btn btn-clear-log" title="清除日誌">🗑 清除</button>
+                </div>
+                <div id="kham-logArea" class="log-area"></div>
+            </div><!-- /kham-tab-basic -->
+
+        </div><!-- /workspace-kham -->
+
+
 
         <!-- ═══════════════════════════════════════════ -->
         <!--  Momoshop 面板                              -->
@@ -824,7 +1033,7 @@
 
         <!-- 頁尾 -->
         <div class="footer">
-            <span> kktix.com &nbsp;|&nbsp; tixcraft.com &nbsp;|&nbsp; ticketplus.com.tw &nbsp;|&nbsp; inline.app &nbsp;|&nbsp;
+            <span> kktix.com &nbsp;|&nbsp; tixcraft.com &nbsp;|&nbsp; ticketplus.com.tw &nbsp;|&nbsp; kham.com.tw &nbsp;|&nbsp; ticket.com.tw &nbsp;|&nbsp; inline.app &nbsp;|&nbsp;
                 momoshop.com.tw</span>
         </div>
 

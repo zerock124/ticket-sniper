@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "搶票助手 Pro",
-  "version": "1.0.1",
-  "description": "KKTIX、Tixcraft 與 TicketPlus 整合自動搶票工具，支援區域選擇、數量設定、驗證碼辨識與自動流程執行",
+  "version": "1.0.2",
+  "description": "KKTIX、Tixcraft、TicketPlus 與寬宏/年代整合自動搶票工具，支援區域選擇、數量設定、驗證碼辨識與自動流程執行",
   "permissions": [
     "storage",
     "activeTab",
@@ -21,6 +21,10 @@
     "https://cart.momoshop.com.tw/*",
     "https://ticketplus.com.tw/*",
     "https://*.ticketplus.com.tw/*",
+    "https://kham.com.tw/*",
+    "https://*.kham.com.tw/*",
+    "https://ticket.com.tw/*",
+    "https://*.ticket.com.tw/*",
     "http://localhost:*/*",
     "https://localhost:*/*"
   ],
@@ -132,6 +136,34 @@
       "js": [
         "shared.js",
         "ticketplus/ticketplus-content.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "https://kham.com.tw/*",
+        "https://*.kham.com.tw/*",
+        "https://ticket.com.tw/*",
+        "https://*.ticket.com.tw/*"
+      ],
+      "js": [
+        "kham/kham-alert-override.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "https://kham.com.tw/*",
+        "https://*.kham.com.tw/*",
+        "https://ticket.com.tw/*",
+        "https://*.ticket.com.tw/*"
+      ],
+      "js": [
+        "shared.js",
+        "kham/kham-content.js"
       ],
       "run_at": "document_start",
       "all_frames": true

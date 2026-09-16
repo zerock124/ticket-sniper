@@ -1424,6 +1424,492 @@ function tpInit() {
 }
 
 // ════════════════════════════════════════════════════════════════
+//  寬宏 / 年代（KHAM）邏輯
+// ════════════════════════════════════════════════════════════════
+//  設定欄位對應 chrome_tixcraft.py 的 config_dict：
+//    buyCount             → ticket_number
+//    dateAutoSelect       → date_auto_select.enable
+//    chooseDate/dateMode  → date_auto_select.date_keyword / .mode
+//    areaAutoSelect       → area_auto_select.enable
+//    chooseArea/areaMode  → area_auto_select.area_keyword / .mode
+//    excludeArea          → keyword_exclude
+//    autoReloadComingSoon → tixcraft.auto_reload_coming_soon_page
+//    disableAdjacentSeat  → advanced.disable_adjacent_seat
+//    reloadDelay          → advanced.auto_reload_page_interval
+// ════════════════════════════════════════════════════════════════
+
+// ── KHAM DOM 元素引用 ─────────────────────────────────────────────
+const khBuyCountEl = document.getElementById("kham-buyCount");
+const khChooseDateEl = document.getElementById("kham-chooseDate");
+const khDateModeEl = document.getElementById("kham-dateMode");
+const khChooseAreaEl = document.getElementById("kham-chooseArea");
+const khAreaModeEl = document.getElementById("kham-areaMode");
+const khSaleTimeEl = document.getElementById("kham-saleTime");
+const khSaleLeadSecondsEl = document.getElementById("kham-saleLeadSeconds");
+const khScheduleHintEl = document.getElementById("kham-scheduleHint");
+const khTargetUrlEl = document.getElementById("kham-targetUrl");
+const khExcludeAreaEl = document.getElementById("kham-excludeArea");
+const khOcrApiUrlSelectEl = document.getElementById("kham-ocrApiUrlSelect");
+const khOcrApiUrlCustomEl = document.getElementById("kham-ocrApiUrlCustom");
+const khDateAutoSelectEl = document.getElementById("kham-dateAutoSelect");
+const khAreaAutoSelectEl = document.getElementById("kham-areaAutoSelect");
+const khAutoReloadComingSoonEl = document.getElementById("kham-autoReloadComingSoon");
+const khDisableAdjacentSeatEl = document.getElementById("kham-disableAdjacentSeat");
+const khDateFallbackEl = document.getElementById("kham-dateFallback");
+const khAreaFallbackEl = document.getElementById("kham-areaFallback");
+const khReloadDelayEl = document.getElementById("kham-reloadDelay");
+const khStartBtn = document.getElementById("kham-startBtn");
+const khStopBtn = document.getElementById("kham-stopBtn");
+const khSaveBtn = document.getElementById("kham-saveBtn");
+const khClearLogBtn = document.getElementById("kham-clearLogBtn");
+const khLogArea = document.getElementById("kham-logArea");
+const khStatusDot = document.getElementById("kham-statusDot");
+const khStatusText = document.getElementById("kham-statusText");
+const khOcrDot = document.getElementById("kham-ocrDot");
+const khOcrLabel = document.getElementById("kham-ocrLabel");
+const khCheckOcrBtn = document.getElementById("kham-checkOcrBtn");
+
+// 日誌最大保留筆數
+const KH_MAX_LOG_ENTRIES = 300;
+
+const KH_DEFAULT_OCR_API_URL = "http://localhost:5511/ocr";
+const KH_DEFAULT_EXCLUDE_AREA = "輪椅,身障,身心障礙,視線不完整";
+const KH_URL_PATTERNS = [
+    "https://kham.com.tw/*", "https://*.kham.com.tw/*",
+    "https://ticket.com.tw/*", "https://*.ticket.com.tw/*",
+];
+
+// ── KHAM 工具函式 ─────────────────────────────────────────────────
+
+// 僅渲染日誌到畫面（不寫入 storage）
+function khRenderLogEntry(time, message, type) {
+    const entry = document.createElement("div");
+    entry.className = `log-entry ${type}`;
+    entry.textContent = `[${time}] ${message}`;
+    khLogArea.appendChild(entry);
+    khLogArea.scrollTop = khLogArea.scrollHeight;
+}
+
+// 寫入日誌並持久化到 storage
+function khAddLog(message, type = "info") {
+    const now = new Date().toLocaleTimeString("zh-TW");
+    khRenderLogEntry(now, message, type);
+
+    chrome.storage.local.get(["kham_savedLogs"], (result) => {
+        const logs = result.kham_savedLogs ?? [];
+        logs.push({ time: now, message, type });
+        if (logs.length > KH_MAX_LOG_ENTRIES) {
+            logs.splice(0, logs.length - KH_MAX_LOG_ENTRIES);
+        }
+        chrome.storage.local.set({ kham_savedLogs: logs });
+    });
+}
+
+function khSetStatus(state, text) {
+    khStatusDot.className = `status-dot ${state}`;
+    khStatusText.textContent = text;
+}
+
+// 以半形逗號分隔關鍵字為陣列
+function khParseKeywords(raw) {
+    return raw.split(",").map(s => s.trim()).filter(s => s.length > 0);
+}
+
+// ── KHAM OCR API 輔助函式（比照 Tixcraft）──────────────────────────
+
+function khGetOcrApiUrl() {
+    if (khOcrApiUrlSelectEl.value === "__custom__") {
+        return khOcrApiUrlCustomEl.value.trim() || KH_DEFAULT_OCR_API_URL;
+    }
+    return khOcrApiUrlSelectEl.value;
+}
+
+function khGetOcrBaseUrl() {
+    const apiUrl = khGetOcrApiUrl().replace(/\/+$/, "");
+    return apiUrl.endsWith("/ocr") ? apiUrl.slice(0, -4) : apiUrl;
+}
+
+function khSetOcrApiUrl(url) {
+    const options = Array.from(khOcrApiUrlSelectEl.options).map(o => o.value);
+    if (options.includes(url) && url !== "__custom__") {
+        khOcrApiUrlSelectEl.value = url;
+        khOcrApiUrlCustomEl.style.display = "none";
+    } else {
+        khOcrApiUrlSelectEl.value = "__custom__";
+        khOcrApiUrlCustomEl.value = url;
+        khOcrApiUrlCustomEl.style.display = "block";
+    }
+}
+
+khOcrApiUrlSelectEl.addEventListener("change", () => {
+    if (khOcrApiUrlSelectEl.value === "__custom__") {
+        khOcrApiUrlCustomEl.style.display = "block";
+        khOcrApiUrlCustomEl.focus();
+    } else {
+        khOcrApiUrlCustomEl.style.display = "none";
+    }
+});
+
+function khSetOcrStatus(online) {
+    if (online) {
+        khOcrDot.className = "ocr-dot online";
+        khOcrLabel.textContent = "OCR Server：✅ 已連線";
+        khOcrLabel.style.color = "#4caf50";
+    } else {
+        khOcrDot.className = "ocr-dot offline";
+        khOcrLabel.textContent = "OCR Server：❌ 未連線（請啟動 python ocr_server.py）";
+        khOcrLabel.style.color = "#ef5350";
+    }
+}
+
+async function khCheckOcrServer() {
+    try {
+        const res = await fetch(khGetOcrBaseUrl() + "/health", {
+            method: "GET",
+            signal: AbortSignal.timeout(3000),
+        });
+        const data = await res.json();
+        const isOnline = data.status === "ok";
+        khSetOcrStatus(isOnline);
+
+        if (isOnline) {
+            chrome.storage.local.set({ kham_ocrVerifiedAt: Date.now() }, () => {
+                khAddLog("✅ OCR Server 驗證成功，有效期限 1 小時", "success");
+            });
+        }
+        return isOnline;
+    } catch (_) {
+        khSetOcrStatus(false);
+        return false;
+    }
+}
+
+function khIsOcrVerificationValid() {
+    return new Promise((resolve) => {
+        chrome.storage.local.get(["kham_ocrVerifiedAt"], (result) => {
+            if (!result.kham_ocrVerifiedAt) { resolve(false); return; }
+            resolve(Date.now() - result.kham_ocrVerifiedAt < 60 * 60 * 1000);
+        });
+    });
+}
+
+khCheckOcrBtn.addEventListener("click", () => {
+    khOcrLabel.textContent = "OCR Server：檢查中...";
+    khOcrLabel.style.color = "#aaa";
+    khOcrDot.className = "ocr-dot";
+    khCheckOcrServer();
+});
+
+// ── KHAM 開賣時間排程（共用 TicketPlus 的換算與格式化函式）───────────
+
+let khCountdownTimer = null;
+
+function khUpdateScheduleHint() {
+    const leadSeconds = parseFloat(khSaleLeadSecondsEl.value) || 0;
+    const startAt = tpResolveScheduledStartAt(khSaleTimeEl.value, leadSeconds);
+
+    if (!startAt) {
+        khScheduleHintEl.textContent = "未設定開賣時間，按下「開始搶票」會立即執行";
+        return;
+    }
+
+    const startLabel = new Date(startAt).toLocaleString("zh-TW");
+    khScheduleHintEl.textContent = startAt <= Date.now()
+        ? `⚠️ 啟動時間（${startLabel}）已過，按下「開始搶票」會立即執行`
+        : `實際啟動時間：${startLabel}（開賣前 ${leadSeconds} 秒）`;
+}
+
+function khStopCountdown() {
+    if (!khCountdownTimer) return;
+    clearInterval(khCountdownTimer);
+    khCountdownTimer = null;
+}
+
+function khStartCountdown(startAt) {
+    khStopCountdown();
+
+    const tick = () => {
+        const remain = startAt - Date.now();
+        if (remain <= 0) {
+            khStopCountdown();
+            khSetStatus("running", "搶票執行中...");
+            return;
+        }
+        khSetStatus("running", `等待開賣：${tpFormatCountdown(remain)}`);
+    };
+
+    tick();
+    khCountdownTimer = setInterval(tick, 250);
+}
+
+khSaleTimeEl.addEventListener("input", khUpdateScheduleHint);
+khSaleLeadSecondsEl.addEventListener("input", khUpdateScheduleHint);
+
+// ── KHAM 設定讀取 / 儲存 ──────────────────────────────────────────
+
+function khLoadSettings() {
+    chrome.storage.local.get(
+        [
+            "kham_buyCount", "kham_dateAutoSelect", "kham_chooseDate", "kham_dateMode",
+            "kham_areaAutoSelect", "kham_chooseArea", "kham_areaMode", "kham_excludeArea",
+            "kham_autoReloadComingSoon", "kham_disableAdjacentSeat", "kham_reloadDelay",
+            "kham_dateFallback", "kham_areaFallback", "kham_targetUrl", "kham_ocrApiUrl",
+            "kham_saleTime", "kham_saleLeadSeconds",
+        ],
+        (result) => {
+            khBuyCountEl.value = result.kham_buyCount ?? 2;
+            khDateAutoSelectEl.value = String(result.kham_dateAutoSelect ?? true);
+            khChooseDateEl.value = result.kham_chooseDate ?? "";
+            khDateModeEl.value = result.kham_dateMode ?? "random";
+            khAreaAutoSelectEl.value = String(result.kham_areaAutoSelect ?? true);
+            khChooseAreaEl.value = result.kham_chooseArea ?? "";
+            khAreaModeEl.value = result.kham_areaMode ?? "random";
+            khExcludeAreaEl.value = result.kham_excludeArea ?? KH_DEFAULT_EXCLUDE_AREA;
+            khAutoReloadComingSoonEl.value = String(result.kham_autoReloadComingSoon ?? true);
+            khDisableAdjacentSeatEl.value = String(result.kham_disableAdjacentSeat ?? false);
+            khReloadDelayEl.value = result.kham_reloadDelay ?? 0.1;
+            khDateFallbackEl.value = result.kham_dateFallback ?? "refresh";
+            khAreaFallbackEl.value = result.kham_areaFallback ?? "refresh";
+            khTargetUrlEl.value = result.kham_targetUrl ?? "";
+            khSetOcrApiUrl(result.kham_ocrApiUrl ?? KH_DEFAULT_OCR_API_URL);
+            khSaleTimeEl.value = result.kham_saleTime ?? "";
+            khSaleLeadSecondsEl.value = result.kham_saleLeadSeconds ?? 3;
+            khUpdateScheduleHint();
+        }
+    );
+}
+
+function khBuildSettings() {
+    return {
+        buyCount: parseInt(khBuyCountEl.value, 10) || 2,
+        dateAutoSelect: khDateAutoSelectEl.value === "true",
+        chooseDate: khChooseDateEl.value.trim(),
+        dateMode: khDateModeEl.value,
+        areaAutoSelect: khAreaAutoSelectEl.value === "true",
+        chooseArea: khChooseAreaEl.value.trim(),
+        areaMode: khAreaModeEl.value,
+        excludeArea: khExcludeAreaEl.value.trim(),
+        autoReloadComingSoon: khAutoReloadComingSoonEl.value === "true",
+        disableAdjacentSeat: khDisableAdjacentSeatEl.value === "true",
+        reloadDelay: parseFloat(khReloadDelayEl.value) || 0,
+        dateFallback: khDateFallbackEl.value,
+        areaFallback: khAreaFallbackEl.value,
+        targetUrl: khTargetUrlEl.value.trim(),
+        ocrApiUrl: khGetOcrApiUrl(),
+        saleTime: khSaleTimeEl.value,
+        saleLeadSeconds: parseFloat(khSaleLeadSecondsEl.value) || 0,
+    };
+}
+
+// 把設定寫回 storage（供 khSaveBtn 與 khStartBtn 共用）
+function khSettingsToStorage(settings) {
+    return {
+        kham_buyCount: settings.buyCount,
+        kham_dateAutoSelect: settings.dateAutoSelect,
+        kham_chooseDate: settings.chooseDate,
+        kham_dateMode: settings.dateMode,
+        kham_areaAutoSelect: settings.areaAutoSelect,
+        kham_chooseArea: settings.chooseArea,
+        kham_areaMode: settings.areaMode,
+        kham_excludeArea: settings.excludeArea,
+        kham_autoReloadComingSoon: settings.autoReloadComingSoon,
+        kham_disableAdjacentSeat: settings.disableAdjacentSeat,
+        kham_reloadDelay: settings.reloadDelay,
+        kham_dateFallback: settings.dateFallback,
+        kham_areaFallback: settings.areaFallback,
+        kham_targetUrl: settings.targetUrl,
+        kham_ocrApiUrl: settings.ocrApiUrl,
+        kham_saleTime: settings.saleTime,
+        kham_saleLeadSeconds: settings.saleLeadSeconds,
+    };
+}
+
+// 把 popup 的字串設定轉成 content script 的 START payload
+function khBuildStartPayload(settings) {
+    const scheduledStartAt = tpResolveScheduledStartAt(settings.saleTime, settings.saleLeadSeconds);
+
+    return {
+        buyCount: settings.buyCount,
+        dateAutoSelect: settings.dateAutoSelect,
+        chooseDate: khParseKeywords(settings.chooseDate),
+        dateMode: settings.dateMode,
+        areaAutoSelect: settings.areaAutoSelect,
+        chooseArea: khParseKeywords(settings.chooseArea),
+        areaMode: settings.areaMode,
+        excludeArea: khParseKeywords(settings.excludeArea),
+        autoReloadComingSoon: settings.autoReloadComingSoon,
+        disableAdjacentSeat: settings.disableAdjacentSeat,
+        reloadDelay: settings.reloadDelay,
+        dateFallback: settings.dateFallback,
+        areaFallback: settings.areaFallback,
+        targetUrl: settings.targetUrl,
+        ocrApiUrl: settings.ocrApiUrl,
+        scheduledStartAt: scheduledStartAt > Date.now() ? scheduledStartAt : 0,
+    };
+}
+
+// ── KHAM 與 Content Script 通訊 ──────────────────────────────────
+
+async function khSendToContent(action, data = {}) {
+    const tabId = await popupGetActiveTabId(KH_URL_PATTERNS);
+    if (!tabId) {
+        khAddLog("❌ 找不到寬宏／年代分頁，請確認已開啟 kham.com.tw 或 ticket.com.tw", "error");
+        return;
+    }
+
+    await popupInjectFiles(tabId, ["shared.js", "kham/kham-content.js"], (err) => {
+        khAddLog(`⚠️ 注入腳本失敗：${err.message}`, "warn");
+    });
+
+    await popupDelay(300);
+
+    popupSendMessage(
+        tabId,
+        { action, ...data },
+        (response) => {
+            if (response?.log) {
+                khAddLog(response.log, response.type ?? "info");
+            }
+        },
+        (runtimeError) => {
+            khAddLog(`⚠️ 通訊錯誤：${runtimeError.message}`, "warn");
+            khAddLog("請確認已在寬宏／年代頁面，並重新整理後再試", "info");
+        }
+    );
+}
+
+// ── KHAM 按鈕事件 ─────────────────────────────────────────────────
+
+khStartBtn.addEventListener("click", async () => {
+    const settings = khBuildSettings();
+
+    if (!settings.buyCount || settings.buyCount < 1) {
+        khAddLog("❌ 步驟 1：購買數量必須大於 0", "error");
+        showToast("請填寫步驟 1：購買數量", "error");
+        return;
+    }
+
+    // 驗證碼需要本機 OCR：驗證過期時先自動重新檢查一次
+    const isOcrReady = (await khIsOcrVerificationValid()) || (await khCheckOcrServer());
+    if (!isOcrReady) {
+        khAddLog("❌ OCR Server 未連線，請先啟動 ocr_server.py 後點擊 🔄 重新驗證", "error");
+        showToast("OCR Server 未連線", "error");
+        return;
+    }
+
+    const startPayload = khBuildStartPayload(settings);
+
+    await popupStorageSet({
+        ...khSettingsToStorage(settings),
+        kham_isRunning: true,
+        kham_runningConfig: startPayload,
+    });
+
+    khStartBtn.disabled = true;
+    khStopBtn.disabled = false;
+
+    if (startPayload.scheduledStartAt) {
+        const saleLabel = new Date(settings.saleTime).toLocaleString("zh-TW");
+        const startLabel = new Date(startPayload.scheduledStartAt).toLocaleString("zh-TW");
+        khAddLog(`⏰ 已排程寬宏搶票：${saleLabel} 開賣，提前 ${settings.saleLeadSeconds} 秒於 ${startLabel} 啟動`, "info");
+        khAddLog("等待期間請保持寬宏／年代分頁開啟，時間到會自動執行", "info");
+        khStartCountdown(startPayload.scheduledStartAt);
+    } else {
+        if (settings.saleTime) {
+            khAddLog("⚠️ 設定的開賣時間已過，改為立即執行", "warn");
+        }
+        khSetStatus("running", "搶票執行中...");
+        khAddLog("🚀 開始寬宏搶票流程", "info");
+    }
+
+    if (settings.targetUrl) khAddLog(`目標網址：${settings.targetUrl}`, "info");
+    if (startPayload.chooseDate.length > 0) {
+        const dateFallbackLabel = settings.dateFallback === "select_first"
+            ? "選擇可購買場次"
+            : `重整（${settings.reloadDelay}秒）`;
+        khAddLog(`場次關鍵字：${startPayload.chooseDate.join(" / ")}（找不到時：${dateFallbackLabel}）`, "info");
+    }
+    if (startPayload.chooseArea.length > 0) {
+        const areaFallbackLabel = settings.areaFallback === "select_first"
+            ? "選擇可購買區域"
+            : `重整（${settings.reloadDelay}秒）`;
+        khAddLog(`區域關鍵字：${startPayload.chooseArea.join(" / ")}（找不到時：${areaFallbackLabel}）`, "info");
+    }
+    if (startPayload.excludeArea.length > 0) {
+        khAddLog(`排除關鍵字：${startPayload.excludeArea.join(" / ")}`, "info");
+    }
+
+    await khSendToContent("START", startPayload);
+});
+
+khStopBtn.addEventListener("click", async () => {
+    khStopCountdown();
+    await popupSetRunningState("kham", false);
+    khSetStatus("idle", "已停止");
+    khStartBtn.disabled = false;
+    khStopBtn.disabled = true;
+    khAddLog("⏹ 使用者手動停止", "warn");
+    await khSendToContent("STOP");
+});
+
+khSaveBtn.addEventListener("click", () => {
+    const settings = khBuildSettings();
+    chrome.storage.local.set(khSettingsToStorage(settings), () => {
+        showToast("寬宏設定已儲存", "success");
+        khAddLog("✅ 寬宏設定已儲存", "success");
+    });
+});
+
+khClearLogBtn.addEventListener("click", () => {
+    khLogArea.innerHTML = "";
+    chrome.storage.local.remove("kham_savedLogs");
+});
+
+// ── KHAM 初始化 ───────────────────────────────────────────────────
+
+function khInit() {
+    khLoadSettings();
+
+    chrome.storage.local.get(
+        ["kham_isRunning", "kham_runningConfig", "kham_savedLogs", "kham_ocrVerifiedAt", "globalEnabled"],
+        async (result) => {
+            // 還原歷史日誌
+            (result.kham_savedLogs ?? []).forEach(({ time, message, type }) => {
+                khRenderLogEntry(time, message, type);
+            });
+
+            // 恢復 OCR 驗證狀態
+            if (result.kham_ocrVerifiedAt && Date.now() - result.kham_ocrVerifiedAt < 60 * 60 * 1000) {
+                khSetOcrStatus(true);
+            } else {
+                await khCheckOcrServer();
+            }
+
+            const globalEnabled = result.globalEnabled !== false; // 預設為 true
+
+            if (result.kham_isRunning) {
+                khStartBtn.disabled = true;
+                khStopBtn.disabled = false;
+
+                // 側邊欄重開時，從進行中的設定接回開賣倒數
+                const scheduledStartAt = result.kham_runningConfig?.scheduledStartAt ?? 0;
+                if (scheduledStartAt > Date.now()) {
+                    khStartCountdown(scheduledStartAt);
+                    khAddLog(`偵測到寬宏排程等待中，預計 ${new Date(scheduledStartAt).toLocaleString("zh-TW")} 啟動`, "warn");
+                } else {
+                    khSetStatus("running", "搶票執行中...");
+                    khAddLog("偵測到寬宏搶票流程仍在執行中", "warn");
+                }
+            } else if (globalEnabled) {
+                khAddLog("寬宏助手已載入，請設定場次與區域關鍵字後開始搶票", "info");
+            } else {
+                khAddLog("⚠️ 腳本注入已停用，請開啟「啟用腳本注入」開關", "warn");
+            }
+        }
+    );
+}
+
+// ════════════════════════════════════════════════════════════════
 //  Momoshop 邏輯
 // ════════════════════════════════════════════════════════════════
 
@@ -2136,6 +2622,33 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
         return;
     }
 
+    // ── 寬宏 / 年代 訊息 ──────────────────────────────────────
+    if (msg.from === "kham-content") {
+        switch (msg.event) {
+            case "LOG":
+                khAddLog(msg.text, msg.type ?? "info");
+                break;
+            case "DONE":
+                chrome.storage.local.set({ kham_isRunning: false });
+                khStopCountdown();
+                khSetStatus("idle", "流程完成");
+                khStartBtn.disabled = false;
+                khStopBtn.disabled = true;
+                khAddLog("🎉 寬宏已進入購物車頁！", "success");
+                showToast("寬宏已進入購物車頁", "success", 4000);
+                break;
+            case "RELOAD":
+                khAddLog("🔄 寬宏頁面重新整理中...", "warn");
+                break;
+            case "ERROR":
+                khStopCountdown();
+                khSetStatus("error", "發生錯誤");
+                khAddLog(`❌ ${msg.text}`, "error");
+                break;
+        }
+        return;
+    }
+
     // ── Momoshop 訊息 ─────────────────────────────────────────
     if (msg.from === "momoshop-content") {
         const tabId = sender?.tab?.id;
@@ -2179,6 +2692,7 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
 kktixInit();
 tcInit();
 tpInit();
+khInit();
 momoInit();
 
 // ════════════════════════════════════════════════════════════════
