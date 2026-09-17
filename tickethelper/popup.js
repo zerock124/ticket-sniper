@@ -686,9 +686,39 @@ function tcGetOcrApiUrl() {
     return tcOcrApiUrlSelectEl.value;
 }
 
+/**
+ * OCR 服務的根路徑（規則與 kham 的 khGetOcrBaseUrl、tixcraft-content.js 的 normalizeOcrApiUrl 一致）
+ * - 結尾有斜線：整段就是根路徑，例如 https://example.com/ocr/ → /ocr/health、/ocr/ocr
+ * - 否則以 /ocr 結尾視為辨識端點本身，例如 http://localhost:5511/ocr → /health
+ */
 function tcGetOcrBaseUrl() {
-    const apiUrl = tcGetOcrApiUrl().replace(/\/+$/, "");
-    return apiUrl.endsWith("/ocr") ? apiUrl.slice(0, -4) : apiUrl;
+    const rawUrl = tcGetOcrApiUrl().trim();
+    if (rawUrl.endsWith("/")) return rawUrl.replace(/\/+$/, "");
+    return rawUrl.endsWith("/ocr") ? rawUrl.slice(0, -4) : rawUrl;
+}
+
+/**
+ * 健康檢查要嘗試的根路徑（依序）
+ * 輸入 https://example.com/ocr 時先試 /ocr/health（反向代理掛在 /ocr 底下），
+ * 再試 /health（/ocr 本身就是辨識端點，例如本機 ocr_server.py）。
+ */
+function tcGetOcrBaseCandidates() {
+    const trimmed = tcGetOcrApiUrl().trim().replace(/\/+$/, "");
+    const candidates = [trimmed];
+    if (trimmed.endsWith("/ocr")) candidates.push(trimmed.slice(0, -4));
+    return [...new Set(candidates.filter(Boolean))];
+}
+
+// 健康檢查實際成功的根路徑（連同當時的輸入值一起保存，輸入改變就失效）
+let tcDetectedOcr = { inputUrl: "", baseUrl: "" };
+
+/** 送給 content script 的辨識端點：優先使用健康檢查偵測到的根路徑 */
+function tcResolveOcrEndpoint() {
+    const inputUrl = tcGetOcrApiUrl().trim();
+    const baseUrl = tcDetectedOcr.inputUrl === inputUrl && tcDetectedOcr.baseUrl
+        ? tcDetectedOcr.baseUrl
+        : tcGetOcrBaseUrl();
+    return `${baseUrl}/ocr`;
 }
 
 function tcSetOcrApiUrl(url) {
@@ -714,25 +744,34 @@ tcOcrApiUrlSelectEl.addEventListener("change", () => {
 });
 
 async function tcCheckOcrServer() {
-    const healthUrl = tcGetOcrBaseUrl() + "/health";
+    const inputUrl = tcGetOcrApiUrl().trim();
+    const triedUrls = [];
 
-    try {
-        const res = await fetch(healthUrl, {
-            method: "GET",
-            signal: AbortSignal.timeout(3000),
-        });
-        const data = await res.json();
-        const isOnline = data.status === "ok";
-        tcSetOcrStatus(isOnline);
-
-        if (isOnline) {
-            chrome.storage.local.set({ tixcraft_ocrVerifiedAt: Date.now() }, () => {
-                tcAddLog("✅ OCR Server 驗證成功，有效期限 1 小時", "success");
+    for (const baseUrl of tcGetOcrBaseCandidates()) {
+        const healthUrl = `${baseUrl}/health`;
+        triedUrls.push(healthUrl);
+        try {
+            const res = await fetch(healthUrl, {
+                method: "GET",
+                signal: AbortSignal.timeout(3000),
             });
+            const data = await res.json();
+            if (data.status !== "ok") continue;
+
+            tcDetectedOcr = { inputUrl, baseUrl };
+            tcSetOcrStatus(true);
+            chrome.storage.local.set({ tixcraft_ocrVerifiedAt: Date.now(), tixcraft_ocrDetected: tcDetectedOcr }, () => {
+                tcAddLog(`✅ OCR Server 驗證成功（${healthUrl}），辨識端點：${baseUrl}/ocr，有效期限 1 小時`, "success");
+            });
+            return true;
+        } catch (_) {
+            // 試下一個候選路徑
         }
-    } catch (_) {
-        tcSetOcrStatus(false);
     }
+
+    tcSetOcrStatus(false);
+    tcAddLog(`❌ OCR Server 驗證失敗，已嘗試：${triedUrls.join("、")}`, "error");
+    return false;
 }
 
 function tcIsOcrVerificationValid() {
@@ -753,9 +792,10 @@ function tcLoadSettings() {
             "tixcraft_buyCount", "tixcraft_chooseDate", "tixcraft_chooseArea",
             "tixcraft_excludeArea", "tixcraft_ocrApiUrl", "tixcraft_areaFallback",
             "tixcraft_dateFallback", "tixcraft_reloadDelay", "tixcraft_targetUrl",
-            "tixcraft_verifyCode",
+            "tixcraft_verifyCode", "tixcraft_ocrDetected",
         ],
         (result) => {
+            if (result.tixcraft_ocrDetected?.baseUrl) tcDetectedOcr = result.tixcraft_ocrDetected;
             tcBuyCountEl.value = result.tixcraft_buyCount ?? 2;
             tcChooseDateEl.value = result.tixcraft_chooseDate ?? "";
             tcChooseAreaEl.value = result.tixcraft_chooseArea ?? "";
@@ -864,7 +904,8 @@ tcStartBtn.addEventListener("click", async () => {
             chooseDate: settings.chooseDate,
             chooseArea: settings.chooseArea,
             excludeArea: settings.excludeArea,
-            ocrApiUrl: settings.ocrApiUrl,
+            // 使用健康檢查偵測到的辨識端點，頁面重整後 background 恢復流程時沿用
+            ocrApiUrl: tcResolveOcrEndpoint(),
             areaFallback: settings.areaFallback,
             dateFallback: settings.dateFallback,
             reloadDelay: settings.reloadDelay,
@@ -901,7 +942,7 @@ tcStartBtn.addEventListener("click", async () => {
         chooseDate: chooseDateArr,
         chooseArea: chooseAreaArr,
         excludeArea: settings.excludeArea,
-        ocrApiUrl: settings.ocrApiUrl,
+        ocrApiUrl: tcResolveOcrEndpoint(),
         areaFallback: settings.areaFallback,
         dateFallback: settings.dateFallback,
         reloadDelay: settings.reloadDelay,

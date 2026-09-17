@@ -43,12 +43,16 @@ if (window.__tixcraftLoaded) {
 
     /**
      * 正規化 OCR API URL
-     * 確保 URL 結尾是 /ocr
+     * 轉成 OCR 辨識端點（規則與 popup.js tcGetOcrBaseUrl 一致）
+     * - 結尾有斜線視為服務根路徑：https://example.com/ocr/ → https://example.com/ocr/ocr
+     * - 否則以 /ocr 結尾就是端點本身：http://localhost:5511/ocr → 不變
+     * popup 健康檢查成功後會直接傳入偵測到的端點（例如 https://example.com/ocr/ocr）
      * @param {string} value - 輸入的 URL
      * @returns {string} 正規化後的 URL
      */
     function normalizeOcrApiUrl(value) {
-        const raw = String(value || "http://localhost:5511/ocr").trim().replace(/\/+$/, "");
+        const raw = String(value || "http://localhost:5511/ocr").trim();
+        if (raw.endsWith("/")) return `${raw.replace(/\/+$/, "")}/ocr`;
         return raw.endsWith("/ocr") ? raw : `${raw}/ocr`;
     }
 
