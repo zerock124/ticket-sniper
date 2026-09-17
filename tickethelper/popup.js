@@ -1524,9 +1524,40 @@ function khGetOcrApiUrl() {
     return khOcrApiUrlSelectEl.value;
 }
 
+/**
+ * OCR 服務的根路徑（/health 與 /ocr 都掛在這底下）
+ * - 結尾有斜線：整段就是根路徑，例如反向代理 https://example.com/ocr/ → /ocr/health、/ocr/ocr
+ * - 結尾沒有斜線且以 /ocr 結束：視為辨識端點本身，例如 http://localhost:5511/ocr → /health
+ * 必須與 kham-content.js 的 normalizeOcrApiUrl 規則一致
+ */
 function khGetOcrBaseUrl() {
-    const apiUrl = khGetOcrApiUrl().replace(/\/+$/, "");
-    return apiUrl.endsWith("/ocr") ? apiUrl.slice(0, -4) : apiUrl;
+    const rawUrl = khGetOcrApiUrl().trim();
+    if (rawUrl.endsWith("/")) return rawUrl.replace(/\/+$/, "");
+    return rawUrl.endsWith("/ocr") ? rawUrl.slice(0, -4) : rawUrl;
+}
+
+/**
+ * 健康檢查要嘗試的根路徑（依序）
+ * 輸入 https://example.com/ocr 或 https://example.com/ocr/ 時，先試 /ocr/health（反向代理掛在 /ocr 底下），
+ * 再試 /health（/ocr 本身就是辨識端點，例如本機 ocr_server.py）。不必再靠結尾斜線區分。
+ */
+function khGetOcrBaseCandidates() {
+    const trimmed = khGetOcrApiUrl().trim().replace(/\/+$/, "");
+    const candidates = [trimmed];
+    if (trimmed.endsWith("/ocr")) candidates.push(trimmed.slice(0, -4));
+    return [...new Set(candidates.filter(Boolean))];
+}
+
+// 健康檢查實際成功的根路徑（連同當時的輸入值一起保存，輸入改變就失效）
+let khDetectedOcr = { inputUrl: "", baseUrl: "" };
+
+/** 送給 content script 的辨識端點：優先使用健康檢查偵測到的根路徑 */
+function khResolveOcrEndpoint() {
+    const inputUrl = khGetOcrApiUrl().trim();
+    const baseUrl = khDetectedOcr.inputUrl === inputUrl && khDetectedOcr.baseUrl
+        ? khDetectedOcr.baseUrl
+        : khGetOcrBaseUrl();
+    return `${baseUrl}/ocr`;
 }
 
 function khSetOcrApiUrl(url) {
@@ -1563,25 +1594,34 @@ function khSetOcrStatus(online) {
 }
 
 async function khCheckOcrServer() {
-    try {
-        const res = await fetch(khGetOcrBaseUrl() + "/health", {
-            method: "GET",
-            signal: AbortSignal.timeout(3000),
-        });
-        const data = await res.json();
-        const isOnline = data.status === "ok";
-        khSetOcrStatus(isOnline);
+    const inputUrl = khGetOcrApiUrl().trim();
+    const triedUrls = [];
 
-        if (isOnline) {
-            chrome.storage.local.set({ kham_ocrVerifiedAt: Date.now() }, () => {
-                khAddLog("✅ OCR Server 驗證成功，有效期限 1 小時", "success");
+    for (const baseUrl of khGetOcrBaseCandidates()) {
+        const healthUrl = `${baseUrl}/health`;
+        triedUrls.push(healthUrl);
+        try {
+            const res = await fetch(healthUrl, {
+                method: "GET",
+                signal: AbortSignal.timeout(3000),
             });
+            const data = await res.json();
+            if (data.status !== "ok") continue;
+
+            khDetectedOcr = { inputUrl, baseUrl };
+            khSetOcrStatus(true);
+            chrome.storage.local.set({ kham_ocrVerifiedAt: Date.now(), kham_ocrDetected: khDetectedOcr }, () => {
+                khAddLog(`✅ OCR Server 驗證成功（${healthUrl}），辨識端點：${baseUrl}/ocr，有效期限 1 小時`, "success");
+            });
+            return true;
+        } catch (_) {
+            // 試下一個候選路徑
         }
-        return isOnline;
-    } catch (_) {
-        khSetOcrStatus(false);
-        return false;
     }
+
+    khSetOcrStatus(false);
+    khAddLog(`❌ OCR Server 驗證失敗，已嘗試：${triedUrls.join("、")}`, "error");
+    return false;
 }
 
 function khIsOcrVerificationValid() {
@@ -1654,7 +1694,7 @@ function khLoadSettings() {
             "kham_areaAutoSelect", "kham_chooseArea", "kham_areaMode", "kham_excludeArea",
             "kham_autoReloadComingSoon", "kham_disableAdjacentSeat", "kham_reloadDelay",
             "kham_dateFallback", "kham_areaFallback", "kham_targetUrl", "kham_ocrApiUrl",
-            "kham_saleTime", "kham_saleLeadSeconds",
+            "kham_saleTime", "kham_saleLeadSeconds", "kham_ocrDetected",
         ],
         (result) => {
             khBuyCountEl.value = result.kham_buyCount ?? 2;
@@ -1672,6 +1712,7 @@ function khLoadSettings() {
             khAreaFallbackEl.value = result.kham_areaFallback ?? "refresh";
             khTargetUrlEl.value = result.kham_targetUrl ?? "";
             khSetOcrApiUrl(result.kham_ocrApiUrl ?? KH_DEFAULT_OCR_API_URL);
+            if (result.kham_ocrDetected?.baseUrl) khDetectedOcr = result.kham_ocrDetected;
             khSaleTimeEl.value = result.kham_saleTime ?? "";
             khSaleLeadSecondsEl.value = result.kham_saleLeadSeconds ?? 3;
             khUpdateScheduleHint();
@@ -1743,7 +1784,8 @@ function khBuildStartPayload(settings) {
         dateFallback: settings.dateFallback,
         areaFallback: settings.areaFallback,
         targetUrl: settings.targetUrl,
-        ocrApiUrl: settings.ocrApiUrl,
+        // 使用健康檢查偵測到的辨識端點（例如 https://example.com/ocr/ocr）
+        ocrApiUrl: khResolveOcrEndpoint(),
         scheduledStartAt: scheduledStartAt > Date.now() ? scheduledStartAt : 0,
     };
 }

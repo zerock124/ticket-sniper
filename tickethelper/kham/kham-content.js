@@ -75,8 +75,14 @@ if (window.__khamLoaded) {
         sale_start_at: 0,                   // 擴充功能專屬：排程啟動的絕對時間（毫秒），0 代表立即執行
     };
 
+    /**
+     * 轉成 OCR 辨識端點（規則與 popup.js khGetOcrBaseUrl 一致）
+     * - 結尾有斜線視為服務根路徑：https://example.com/ocr/ → https://example.com/ocr/ocr
+     * - 否則以 /ocr 結尾就是端點本身：http://localhost:5511/ocr → 不變
+     */
     function normalizeOcrApiUrl(value) {
-        const raw = String(value || DEFAULT_OCR_API_URL).trim().replace(/\/+$/, "");
+        const raw = String(value || DEFAULT_OCR_API_URL).trim();
+        if (raw.endsWith("/")) return `${raw.replace(/\/+$/, "")}/ocr`;
         return raw.endsWith("/ocr") ? raw : `${raw}/ocr`;
     }
 
@@ -384,7 +390,19 @@ if (window.__khamLoaded) {
      * Python 是 driver.refresh() 之後再 sleep(auto_reload_page_interval)，
      * 瀏覽器端 reload 會直接終止腳本，因此改為先等待相同的時間再 reload。
      */
+    // 導向被擋下時，等待多久才允許下一輪再重整
+    const RELOAD_RETRY_MS = 3000;
     let isReloading = false;
+    let reloadRetryTimer = null;
+
+    function resetReloadState() {
+        isReloading = false;
+        if (reloadRetryTimer !== null) {
+            clearTimeout(reloadRetryTimer);
+            reloadRetryTimer = null;
+        }
+    }
+
     async function reloadPage(config, reason) {
         if (isReloading) return;
         isReloading = true;
@@ -394,7 +412,24 @@ if (window.__khamLoaded) {
         if (config.reload_delay > 0) {
             await helper.delay(config.reload_delay * 1000);
         }
-        window.location.reload();
+
+        // 寬宏是 ASP.NET 頁面，由 postback 進入的頁面呼叫 reload() 會重送表單
+        // （跳出「確認重新提交表單」而卡住），因此改以 GET 重新導向同一網址。
+        // 網址帶 # 時 replace 只會捲動、不會載入，才退回 reload()。
+        if (window.location.hash) {
+            window.location.reload();
+        } else {
+            window.location.replace(window.location.href);
+        }
+
+        // 正常情況頁面已卸載、這段不會執行；若導向被擋下，解除旗標讓下一輪重試，
+        // 否則之後每一輪（包含重新按「開始搶票」）都會直接略過重整
+        reloadRetryTimer = setTimeout(() => {
+            reloadRetryTimer = null;
+            isReloading = false;
+            lastLogText = "";
+            sendLogKham("頁面沒有成功重新整理，下一輪重試", "warn");
+        }, RELOAD_RETRY_MS);
     }
 
     /** 取得 jQuery UI 對話框的訊息文字 */
@@ -416,6 +451,15 @@ if (window.__khamLoaded) {
 
     function isTicketDomain(domainName) {
         return domainName.includes("ticket.com.tw");
+    }
+
+    /** 網址的查詢參數名稱（轉小寫） */
+    function getQueryParamNames(url) {
+        try {
+            return new Set(Array.from(new URL(url).searchParams.keys(), name => name.toLowerCase()));
+        } catch (_) {
+            return new Set();
+        }
     }
 
     /** kham_main 的 model_name：url.split('/')[5] 取前 7 碼（例如 UTK0204） */
@@ -706,18 +750,51 @@ if (window.__khamLoaded) {
      * chrome_tixcraft.py:9243 kham_switch_to_auto_seat
      * [與 Python 的差異] 讀按鈕本身的 class，已是 red（選取中）就不再點
      */
+    //
+    // 購票頁的「購買方式」：
+    //   <div id="choice">
+    //     <button id="BUY_TYPE_1" class="red">自行選位</button>
+    //     <button id="BUY_TYPE_2">電腦配位</button>
+    //   </div>
+    // 目前選中的按鈕帶 class="red"。一律優先切到「電腦配位」，
+    // 點了幾次仍切不過去才退回座位圖自行選位。
+    //
+    // 回傳狀態：
+    //   "auto"    已是電腦配位
+    //   "pending" 已點擊，等待畫面切換
+    //   "manual"  切換失敗，改用自行選位
+    //   "none"    此頁沒有購買方式可選
+    const AUTO_SEAT_MAX_ATTEMPTS = 3;
+    let autoSeatAttempts = 0;
+    let autoSeatPageUrl = "";
+
+    function switchToAutoSeat(isSelected, target) {
+        if (autoSeatPageUrl !== window.location.href) {
+            autoSeatPageUrl = window.location.href;
+            autoSeatAttempts = 0;
+        }
+
+        if (isSelected) return "auto";
+        if (autoSeatAttempts >= AUTO_SEAT_MAX_ATTEMPTS) {
+            sendLogKham(`切換電腦配位 ${AUTO_SEAT_MAX_ATTEMPTS} 次都沒有成功，改為自行選位`, "warn");
+            return "manual";
+        }
+        if (!canRunAction("auto-seat")) return "pending";
+
+        try {
+            target.click();
+            autoSeatAttempts += 1;
+            sendLogKham("切換為電腦配位", "info");
+        } catch (_) {
+            autoSeatAttempts += 1;
+        }
+        return "pending";
+    }
+
     function khamSwitchToAutoSeat() {
         const button = document.querySelector("#BUY_TYPE_2");
-        if (!button) return false;
-        if (button.classList.contains("red")) return true;
-        if (!canRunAction("auto-seat")) return false;
-        try {
-            button.click();
-            sendLogKham("已切換為電腦配位", "info");
-            return true;
-        } catch (_) {
-            return false;
-        }
+        if (!button) return "none";
+        return switchToAutoSeat(button.classList.contains("red"), button);
     }
 
     /**
@@ -726,21 +803,19 @@ if (window.__khamLoaded) {
      */
     function ticketSwitchToAutoSeat() {
         const radio = document.querySelector('input[value="BUY_TYPE_2"]');
-        if (!radio) return false;
-        if (radio.checked) return true;
-        if (!canRunAction("auto-seat")) return false;
-        try {
-            radio.click();
-            sendLogKham("已切換為電腦配位", "info");
-            return true;
-        } catch (_) {
-            return false;
-        }
+        if (!radio) return "none";
+        return switchToAutoSeat(radio.checked, radio);
+    }
+
+    function ensureAutoSeat(domainName) {
+        return isTicketDomain(domainName) ? ticketSwitchToAutoSeat() : khamSwitchToAutoSeat();
     }
 
     /** chrome_tixcraft.py:9380 kham_keyin_captcha_code 的輸入框搜尋順序 */
     function findCaptchaInput() {
         const selectors = [
+            // 新版 captcha 元件：<input id="CHK" placeholder="驗證碼 不分大小寫" maxlength="4">
+            "input#CHK",
             'input[value="驗證碼"]',
             'input[placeholder="驗證碼"]',
             'input[placeholder="請輸入圖片上符號"]',
@@ -799,7 +874,17 @@ if (window.__khamLoaded) {
     function refreshCaptchaImage(modelName) {
         const image = document.getElementById("chk_pic");
         if (!image) return;
-        image.src = `/pic.aspx?TYPE=${modelName}&ts=${Date.now()}`;
+
+        // 新版 captcha 元件有自己的刷新按鈕（會一併處理「載入中」遮罩），優先使用；
+        // content script 無法呼叫頁面的 jQuery，點擊按鈕會在頁面環境執行 onclick
+        const refreshButton = document.querySelector('.captcha img[onclick*="captchaInstance"]');
+        if (refreshButton) {
+            refreshButton.click();
+            return;
+        }
+
+        const baseUrl = image.dataset.captchaUrl || `/pic.aspx?TYPE=${modelName}`;
+        image.src = `${baseUrl}&ts=${Date.now()}`;
     }
 
     /**
@@ -815,12 +900,22 @@ if (window.__khamLoaded) {
 
         // 此頁沒有驗證碼
         if (!input && !image) return true;
-        if (!input || !image) return false;
+        if (!input) {
+            sendLogKham("找不到驗證碼輸入框", "warn");
+            return false;
+        }
+        if (!image) {
+            sendLogKham("找不到驗證碼圖片 #chk_pic", "warn");
+            return false;
+        }
 
         if (getFilledCaptcha().length > 0) return true;
 
         // 圖片尚未載入完成
-        if (!image.complete || image.naturalWidth === 0) return false;
+        if (!image.complete || image.naturalWidth === 0) {
+            sendLogKham("驗證碼圖片載入中", "info");
+            return false;
+        }
 
         // 換圖後給一點時間載入，也避免 OCR 服務被每 50ms 打一次
         if (Date.now() - lastOcrAt < 300) return false;
@@ -913,11 +1008,8 @@ if (window.__khamLoaded) {
 
         if (!config.area_auto_select_enable) return;
 
-        if (isTicketDomain(domainName)) {
-            ticketSwitchToAutoSeat();
-        } else {
-            khamSwitchToAutoSeat();
-        }
+        // 等待切換到電腦配位後再繼續，避免在自行選位畫面填張數
+        if (ensureAutoSeat(domainName) === "pending") return;
 
         if (domainName.includes("kham.com.tw")) {
             // 移除已售完的列；表格載入完成卻沒有任何可選列時重整（py more_script）
@@ -949,8 +1041,139 @@ if (window.__khamLoaded) {
         }
     }
 
+    // ── 座位圖自動選位（擴充功能專屬，Python 端無對應）──────────────
+    //
+    // 部分場次的 UTK0205 不是填張數，而是 #locationChoice > table#TBL 座位圖：
+    //   td.empty[title="VIP區-12排-39號"] 可選、td.people 已售、td.SeatAddCart 已被加入購物車
+    // 點擊後被選取的格子 class 會改變（不再是 empty），以此確認選位成功。
+
+    const SEAT_TABLE_SELECTOR = "#locationChoice table#TBL, table#TBL";
+    // 點擊後多久 class 仍是 empty 就視為沒點到，允許重新選位
+    const SEAT_CLICK_CONFIRM_MS = 800;
+
+    // title → 點擊時間；只記錄本擴充功能點過的座位，避免重複點擊把座位取消
+    const clickedSeats = new Map();
+    let seatPageUrl = "";
+    const reportedSeatClass = new Set();
+
+    function getSeatCell(table, title) {
+        return Array.from(table.querySelectorAll("td[title]")).find(cell => cell.title === title) ?? null;
+    }
+
+    /** 已確認選取的座位數（點過且 class 已不是 empty） */
+    function countSelectedSeats(table) {
+        let selectedCount = 0;
+        for (const [title, clickedAt] of clickedSeats) {
+            const cell = getSeatCell(table, title);
+            if (!cell) {
+                clickedSeats.delete(title);
+                continue;
+            }
+            if (!cell.classList.contains("empty")) {
+                selectedCount += 1;
+                // 回報一次選取後的 class，方便確認網站的「已選取」樣式
+                if (!reportedSeatClass.has(title)) {
+                    reportedSeatClass.add(title);
+                    sendLogKham(`座位 ${title} 已選取（class="${cell.className}"）`, "success");
+                }
+            } else if (Date.now() - clickedAt > SEAT_CLICK_CONFIRM_MS) {
+                sendLogKham(`座位 ${title} 點擊後沒有被選取，重新選位`, "warn");
+                clickedSeats.delete(title);
+            } else {
+                // 剛點擊、畫面尚未更新，先視為已選取，避免同一輪多點
+                selectedCount += 1;
+            }
+        }
+        return selectedCount;
+    }
+
+    /** 每一排的可選座位，保留欄位索引以判斷是否相鄰 */
+    function getEmptySeatRows(table, config) {
+        const rows = [];
+        for (const tr of Array.from(table.rows)) {
+            const seats = [];
+            Array.from(tr.cells).forEach((cell, index) => {
+                if (!cell.classList.contains("empty") || !cell.title) return;
+                if (clickedSeats.has(cell.title)) return;
+                if (resetRowTextIfMatchKeywordExclude(config, cell.title)) return;
+                seats.push({ cell, index });
+            });
+            if (seats.length > 0) rows.push(seats);
+        }
+        return rows;
+    }
+
+    /** 找出同一排中連續 count 個空位（欄位索引相連） */
+    function findAdjacentSeats(rows, count) {
+        const candidates = [];
+        for (const seats of rows) {
+            for (let start = 0; start + count <= seats.length; start += 1) {
+                const group = seats.slice(start, start + count);
+                const isAdjacent = group.every((seat, i) => i === 0 || seat.index === group[i - 1].index + 1);
+                if (isAdjacent) candidates.push(group);
+            }
+        }
+        return candidates;
+    }
+
     /**
-     * UTK0205：.aspx?performance_id= + performance_price_area_id=（py kham_main 第二段）
+     * 座位圖選位
+     * @returns {boolean|null} null 代表此頁沒有座位圖；true 代表已選滿張數
+     */
+    async function khamAutoSelectSeats(config) {
+        const table = document.querySelector(SEAT_TABLE_SELECTOR);
+        if (!table) return null;
+
+        if (seatPageUrl !== window.location.href) {
+            seatPageUrl = window.location.href;
+            clickedSeats.clear();
+            reportedSeatClass.clear();
+        }
+
+        const selectedCount = countSelectedSeats(table);
+        const needCount = config.buy_count - selectedCount;
+        if (needCount <= 0) return true;
+
+        const rows = getEmptySeatRows(table, config);
+        const totalEmpty = rows.reduce((sum, seats) => sum + seats.length, 0);
+        if (totalEmpty === 0) {
+            if (config.auto_reload_coming_soon && isDomReady()) {
+                await reloadPage(config, "座位圖沒有可選座位");
+            }
+            return false;
+        }
+
+        let targetSeats = [];
+        if (selectedCount === 0) {
+            // 優先挑同一排相鄰的座位，依區域選取模式決定挑哪一組
+            const adjacentGroups = findAdjacentSeats(rows, needCount);
+            const group = getTargetItemFromMatchedList(adjacentGroups, config.area_mode);
+            if (group) {
+                targetSeats = group;
+            } else if (config.disable_adjacent_seat || needCount === 1) {
+                targetSeats = rows.flat().slice(0, needCount);
+            } else {
+                sendLogKham(`座位圖沒有 ${needCount} 個相鄰空位（可在進階設定啟用「允許非連續座位」）`, "warn");
+                if (config.auto_reload_coming_soon && isDomReady()) {
+                    await reloadPage(config, "沒有相鄰空位");
+                }
+                return false;
+            }
+        } else {
+            // 補選不足的張數：已有座位時不再要求相鄰
+            targetSeats = rows.flat().slice(0, needCount);
+        }
+
+        for (const { cell } of targetSeats) {
+            clickedSeats.set(cell.title, Date.now());
+            cell.click();
+        }
+        sendLogKham(`點選座位：${targetSeats.map(seat => seat.cell.title).join("、")}`, "info");
+        return false;
+    }
+
+    /**
+     * UTK0205：performance_id + performance_price_area_id（py kham_main 第二段）
      */
     async function khamPriceAreaPage(url, domainName, config) {
         const modelName = getModelName(url);
@@ -967,8 +1190,19 @@ if (window.__khamLoaded) {
 
         closeUiDialog();
 
+        // 優先電腦配位：已切換就填張數；切換失敗才改用座位圖自行選位
+        let seatResult = null;
+        if (config.area_auto_select_enable) {
+            const seatMode = ensureAutoSeat(domainName);
+            if (seatMode === "pending") return;
+            if (seatMode !== "auto") {
+                seatResult = await khamAutoSelectSeats(config);
+            }
+        }
         const isCaptchaSent = await khamCaptcha(config, modelName);
-        const isTicketNumberAssigned = assignTicketNumber(domainName, config);
+        const isTicketNumberAssigned = seatResult === null
+            ? assignTicketNumber(domainName, config)
+            : seatResult;
 
         if (isTicketNumberAssigned && isCaptchaSent) {
             const selector = isTicketDomain(domainName)
@@ -1045,14 +1279,17 @@ if (window.__khamLoaded) {
             }
         }
 
-        // https://kham.com.tw/application/UTK02/UTK0204_.aspx?PERFORMANCE_ID=XXX&PRODUCT_ID=XXX
-        if (lowerUrl.includes(".aspx?performance_id=") && lowerUrl.includes("product_id=")) {
-            await khamPerformancePage(url, domainName, config);
-        }
+        // Python 以字串 ".aspx?performance_id=" 判斷，要求 PERFORMANCE_ID 必須是第一個參數；
+        // 網站參數順序不同時整頁都不會動作，因此改用參數名稱判斷（不分大小寫、不限順序）
+        const queryNames = getQueryParamNames(url);
+        const hasPerformanceId = queryNames.has("performance_id");
 
         // https://kham.com.tw/application/UTK02/UTK0205_.aspx?PERFORMANCE_ID=XXX&GROUP_ID=30&PERFORMANCE_PRICE_AREA_ID=XXX
-        if (lowerUrl.includes(".aspx?performance_id=") && lowerUrl.includes("performance_price_area_id=")) {
+        if (hasPerformanceId && queryNames.has("performance_price_area_id")) {
             await khamPriceAreaPage(url, domainName, config);
+        } else if (hasPerformanceId && queryNames.has("product_id")) {
+            // https://kham.com.tw/application/UTK02/UTK0204_.aspx?PERFORMANCE_ID=XXX&PRODUCT_ID=XXX
+            await khamPerformancePage(url, domainName, config);
         }
 
         // 登入頁：只處理對話框與驗證碼，帳密由使用者手動輸入
@@ -1113,6 +1350,10 @@ if (window.__khamLoaded) {
      */
     async function runMainLoop(config, token) {
         flowCompleted = false;
+        // 重新按「開始搶票」時清掉上一輪殘留的狀態，否則重整旗標與日誌去重會讓流程看起來沒動作
+        resetReloadState();
+        actionTimestamps.clear();
+        lastLogText = "";
 
         if (!(await waitUntilSaleStart(config, token))) return;
 
