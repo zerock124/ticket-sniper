@@ -532,6 +532,22 @@
                                 value="0.1" placeholder="例如：0.1" />
                             <div class="hint">對應 advanced.auto_reload_page_interval</div>
                         </div>
+
+                        <div class="section">
+                            <label class="label" for="ticketplus-apiMode">API 直送模式</label>
+                            <select id="ticketplus-apiMode" class="input">
+                                <option value="false">停用</option>
+                                <option value="true">啟用</option>
+                            </select>
+                            <div class="hint">訂單頁不操作畫面，直接呼叫 enqueue → reserve，成功後跳到確認頁；遇到密碼／驗證問題、自選座位或連續失敗時，自動改回操作畫面</div>
+                        </div>
+
+                        <div class="section">
+                            <label class="label" for="ticketplus-preEnqueueSeconds">開賣前預先排隊秒數</label>
+                            <input type="number" id="ticketplus-preEnqueueSeconds" class="input" min="0" max="60" step="1"
+                                value="12" placeholder="例如：12" />
+                            <div class="hint">只在 API 直送模式有效：開賣前幾秒先送出第一次 enqueue，0 代表停用。效果尚未實測確認，也有被判定為異常行為的風險</div>
+                        </div>
                     </div>
                 </details>
 

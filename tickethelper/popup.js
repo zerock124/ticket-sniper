@@ -1083,6 +1083,8 @@ const tpAutoReloadComingSoonEl = document.getElementById("ticketplus-autoReloadC
 const tpDateFallbackEl = document.getElementById("ticketplus-dateFallback");
 const tpAreaFallbackEl = document.getElementById("ticketplus-areaFallback");
 const tpReloadDelayEl = document.getElementById("ticketplus-reloadDelay");
+const tpApiModeEl = document.getElementById("ticketplus-apiMode");
+const tpPreEnqueueSecondsEl = document.getElementById("ticketplus-preEnqueueSeconds");
 const tpStartBtn = document.getElementById("ticketplus-startBtn");
 const tpStopBtn = document.getElementById("ticketplus-stopBtn");
 const tpSaveBtn = document.getElementById("ticketplus-saveBtn");
@@ -1149,6 +1151,28 @@ function tpResolveScheduledStartAt(saleTime, leadSeconds) {
     return saleAt - Math.max(0, leadSeconds || 0) * 1000;
 }
 
+// API 直送預先排隊的秒數上限（與 content script 的 normalizeConfig 一致）
+const TP_PRE_ENQUEUE_MAX_SECONDS = 60;
+// 預先排隊時多提前啟動的緩衝：腳本啟動後還要抓票區資料、找 token，才送得出第一次 enqueue
+const TP_PRE_ENQUEUE_BUFFER_SECONDS = 5;
+
+function tpClampPreEnqueueSeconds(value) {
+    return Math.min(TP_PRE_ENQUEUE_MAX_SECONDS, Math.max(0, Number(value) || 0));
+}
+
+/**
+ * 實際要提前啟動的秒數
+ * API 直送模式要在開賣前先送出第一次 enqueue，因此腳本必須比「預先排隊秒數」再早一點開始。
+ * @param {{saleLeadSeconds:number, apiMode:boolean, preEnqueueSeconds:number}} settings
+ * @returns {number}
+ */
+function tpResolveLeadSeconds(settings) {
+    const leadSeconds = Math.max(0, settings.saleLeadSeconds || 0);
+    const preEnqueueSeconds = tpClampPreEnqueueSeconds(settings.preEnqueueSeconds);
+    if (!settings.apiMode || preEnqueueSeconds === 0) return leadSeconds;
+    return Math.max(leadSeconds, preEnqueueSeconds + TP_PRE_ENQUEUE_BUFFER_SECONDS);
+}
+
 // 把毫秒數格式化為 hh:mm:ss
 function tpFormatCountdown(ms) {
     const total = Math.max(0, Math.ceil(ms / 1000));
@@ -1162,7 +1186,11 @@ function tpFormatCountdown(ms) {
 function tpUpdateScheduleHint() {
     if (!tpScheduleHintEl) return;
 
-    const leadSeconds = parseFloat(tpSaleLeadSecondsEl.value) || 0;
+    const leadSeconds = tpResolveLeadSeconds({
+        saleLeadSeconds: parseFloat(tpSaleLeadSecondsEl.value) || 0,
+        apiMode: tpApiModeEl.value === "true",
+        preEnqueueSeconds: parseFloat(tpPreEnqueueSecondsEl.value) || 0,
+    });
     const startAt = tpResolveScheduledStartAt(tpSaleTimeEl.value, leadSeconds);
 
     if (!startAt) {
@@ -1206,6 +1234,8 @@ function tpStartCountdown(startAt) {
 
 tpSaleTimeEl.addEventListener("input", tpUpdateScheduleHint);
 tpSaleLeadSecondsEl.addEventListener("input", tpUpdateScheduleHint);
+tpApiModeEl.addEventListener("change", tpUpdateScheduleHint);
+tpPreEnqueueSecondsEl.addEventListener("input", tpUpdateScheduleHint);
 
 // ── TicketPlus 設定讀取 / 儲存 ────────────────────────────────────
 
@@ -1219,6 +1249,7 @@ function tpLoadSettings() {
             "ticketplus_userGuessString", "ticketplus_autoGuessOptions",
             "ticketplus_dateFallback", "ticketplus_areaFallback", "ticketplus_targetUrl",
             "ticketplus_saleTime", "ticketplus_saleLeadSeconds",
+            "ticketplus_apiMode", "ticketplus_preEnqueueSeconds",
         ],
         (result) => {
             tpBuyCountEl.value = result.ticketplus_buyCount ?? 2;
@@ -1238,6 +1269,8 @@ function tpLoadSettings() {
             tpTargetUrlEl.value = result.ticketplus_targetUrl ?? "";
             tpSaleTimeEl.value = result.ticketplus_saleTime ?? "";
             tpSaleLeadSecondsEl.value = result.ticketplus_saleLeadSeconds ?? 3;
+            tpApiModeEl.value = String(result.ticketplus_apiMode ?? false);
+            tpPreEnqueueSecondsEl.value = result.ticketplus_preEnqueueSeconds ?? 12;
             tpUpdateScheduleHint();
         }
     );
@@ -1262,6 +1295,8 @@ function tpBuildSettings() {
         targetUrl: tpTargetUrlEl.value.trim(),
         saleTime: tpSaleTimeEl.value,
         saleLeadSeconds: parseFloat(tpSaleLeadSecondsEl.value) || 0,
+        apiMode: tpApiModeEl.value === "true",
+        preEnqueueSeconds: tpClampPreEnqueueSeconds(parseFloat(tpPreEnqueueSecondsEl.value)),
     };
 }
 
@@ -1303,7 +1338,8 @@ async function tpSendToContent(action, data = {}) {
 function tpBuildStartPayload(settings) {
     // 換算成絕對時間戳，頁面重整後 background 重送 START 仍然有效；
     // 已經過了啟動時間就傳 0，代表立即執行。
-    const scheduledStartAt = tpResolveScheduledStartAt(settings.saleTime, settings.saleLeadSeconds);
+    const scheduledStartAt = tpResolveScheduledStartAt(settings.saleTime, tpResolveLeadSeconds(settings));
+    const saleTimeAt = tpResolveScheduledStartAt(settings.saleTime, 0);
 
     return {
         buyCount: settings.buyCount,
@@ -1322,6 +1358,10 @@ function tpBuildStartPayload(settings) {
         areaFallback: settings.areaFallback,
         targetUrl: settings.targetUrl,
         scheduledStartAt: scheduledStartAt > Date.now() ? scheduledStartAt : 0,
+        apiMode: settings.apiMode,
+        preEnqueueSeconds: settings.preEnqueueSeconds,
+        // 實際開賣時間：API 直送模式用來判斷何時可以 reserve（沒填時改用 API 回傳的 saleStart）
+        saleTimeAt: saleTimeAt,
     };
 }
 
@@ -1345,6 +1385,8 @@ function tpSettingsToStorage(settings) {
         ticketplus_targetUrl: settings.targetUrl,
         ticketplus_saleTime: settings.saleTime,
         ticketplus_saleLeadSeconds: settings.saleLeadSeconds,
+        ticketplus_apiMode: settings.apiMode,
+        ticketplus_preEnqueueSeconds: settings.preEnqueueSeconds,
     };
 }
 
@@ -1373,7 +1415,7 @@ tpStartBtn.addEventListener("click", async () => {
     if (startPayload.scheduledStartAt) {
         const saleLabel = new Date(settings.saleTime).toLocaleString("zh-TW");
         const startLabel = new Date(startPayload.scheduledStartAt).toLocaleString("zh-TW");
-        tpAddLog(`⏰ 已排程 TicketPlus 搶票：${saleLabel} 開賣，提前 ${settings.saleLeadSeconds} 秒於 ${startLabel} 啟動`, "info");
+        tpAddLog(`⏰ 已排程 TicketPlus 搶票：${saleLabel} 開賣，提前 ${tpResolveLeadSeconds(settings)} 秒於 ${startLabel} 啟動`, "info");
         tpAddLog("等待期間請保持 TicketPlus 分頁開啟，時間到會自動執行", "info");
         tpStartCountdown(startPayload.scheduledStartAt);
     } else {
@@ -1399,6 +1441,12 @@ tpStartBtn.addEventListener("click", async () => {
     }
     if (startPayload.excludeArea.length > 0) {
         tpAddLog(`排除關鍵字：${startPayload.excludeArea.join(" / ")}`, "info");
+    }
+    if (settings.apiMode) {
+        const preEnqueueLabel = settings.preEnqueueSeconds > 0
+            ? `開賣前 ${settings.preEnqueueSeconds} 秒預先排隊`
+            : "開賣後才開始排隊";
+        tpAddLog(`API 直送模式：啟用（${preEnqueueLabel}）`, "info");
     }
 
     await tpSendToContent("START", startPayload);

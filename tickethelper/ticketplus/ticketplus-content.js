@@ -17,6 +17,8 @@
 // 3. play_sound_while_ordering 改為 DONE 事件 + Discord 通知。
 // 4. 訂單頁找不到可購票區時，改為點擊頁面上的「更新票數」按鈕（Vue 會直接
 //    更新票區資料），不再整頁 location.reload()；找不到該按鈕時才退回重整。
+// 5. 新增 API 直送模式（config.api_mode）：訂單頁直接呼叫 enqueue → reserve，
+//    可在開賣前預先 enqueue；條件不符時退回上述畫面操作流程。
 //
 // 流程（對應 ticketplus_main）：
 //   /activity/XXX      → 關閉實名制/其他活動對話框 → 自動選場次
@@ -49,6 +51,28 @@ if (window.__ticketplusLoaded) {
     // 更新票數，按鈕選擇器
     const TICKET_NUMBER_PLUS_SELECTOR = "main.v-main > div.v-main__wrap > div > button";
 
+    // API 直送模式（擴充功能專屬）：官方 UI 送出訂單時實際呼叫的兩支 API
+    const API_ENQUEUE_URL = "https://queue.ticketplus.com.tw/queue/api/v1/enqueue";
+    const API_RESERVE_URL = "https://api.ticketplus.com.tw/ticket/api/v1/reserve";
+    const API_ERR_OK = "00";
+    const API_ERR_PENDING = "137";
+    // 連續失敗幾次後改回畫面操作
+    const API_MAX_FAIL_COUNT = 5;
+    // 拿到排隊序號後，reserve 失敗時用同一個序號重試的時間窗與間隔
+    const API_RESERVE_RETRY_WINDOW_MS = 3000;
+    const API_RESERVE_RETRY_INTERVAL_MS = 300;
+    // enqueue / reserve 與 config API 的逾時
+    const API_REQUEST_TIMEOUT_MS = 8000;
+    const API_CONFIG_TIMEOUT_MS = 3000;
+    // 失敗或暫時性錯誤後的退避時間
+    const API_FAIL_BACKOFF_MS = 1000;
+    // 未開賣且離排隊時間還很久時，每隔多久回頭重抓票區資料
+    const API_PENDING_RECHECK_MS = 30000;
+    // reserve 成功後等待跳轉確認頁的時間，逾時仍停在訂單頁就恢復流程
+    const API_NAVIGATE_TIMEOUT_MS = 8000;
+    // 重新抓票區資料的最短間隔，避免 reload_delay 設得很小時狂打 config API
+    const API_CONFIG_POLL_MIN_MS = 300;
+
     // 預設設定（內部一律 snake_case，對應 Python 的 config_dict）
     const DEFAULT_CONFIG = {
         buy_count: 2,                       // config_dict["ticket_number"]
@@ -67,6 +91,9 @@ if (window.__ticketplusLoaded) {
         area_fallback: "refresh",           // 擴充功能專屬：找不到區域時的策略
         target_url: "",                     // 首頁導向用
         sale_start_at: 0,                   // 擴充功能專屬：排程啟動的絕對時間（毫秒），0 代表立即執行
+        api_mode: false,                    // 擴充功能專屬：API 直送模式（enqueue → reserve）
+        pre_enqueue_seconds: 12,            // 擴充功能專屬：開賣前幾秒先送第一次 enqueue，0 代表停用
+        sale_time_at: 0,                    // 擴充功能專屬：popup 填的實際開賣時間（毫秒），API 有 saleStart 時以 API 為準
     };
 
     /**
@@ -97,6 +124,9 @@ if (window.__ticketplusLoaded) {
             area_fallback: raw.areaFallback ?? raw.area_fallback ?? "refresh",
             target_url: String(raw.targetUrl ?? raw.target_url ?? "").trim(),
             sale_start_at: Math.max(0, Number(raw.scheduledStartAt ?? raw.sale_start_at ?? 0) || 0),
+            api_mode: (raw.apiMode ?? raw.api_mode) === true,
+            pre_enqueue_seconds: Math.min(60, Math.max(0, Number(raw.preEnqueueSeconds ?? raw.pre_enqueue_seconds ?? 12) || 0)),
+            sale_time_at: Math.max(0, Number(raw.saleTimeAt ?? raw.sale_time_at ?? 0) || 0),
         };
     }
 
@@ -150,6 +180,14 @@ if (window.__ticketplusLoaded) {
         if (!message) return;
         sendLogTicketplus(`攔截 confirm：${message}`, "warn");
         window.confirm = originalConfirm;
+    });
+
+    // API 直送模式用：MAIN world 攔截到頁面送出的 authorization（只存在記憶體，不寫日誌）
+    let capturedAccessToken = "";
+    window.addEventListener("__ticketplus_token", event => {
+        if (typeof event.detail === "string" && event.detail.length > 0) {
+            capturedAccessToken = event.detail;
+        }
     });
 
     // ============================================================
@@ -1022,6 +1060,565 @@ if (window.__ticketplusLoaded) {
         return ticketplusDict;
     }
 
+    // ============================================================
+    // API 直送模式（擴充功能專屬，Python 端無對應）
+    // ============================================================
+    //
+    // 官方 UI 按下「下一步」後實際做的事：
+    //   1. POST queue.ticketplus.com.tw/queue/api/v1/enqueue  {products}
+    //      → errCode 137（Pending，依 waitSecond 再送）或 00（拿到 uuid）
+    //   2. POST api.ticketplus.com.tw/ticket/api/v1/reserve   {products, uuid}
+    //      → errCode 00 代表保留成功，UI 從 /order/A/B 跳到 /confirm/A/B
+    // 這裡直接呼叫這兩支 API，成功後跳轉確認頁，交給既有的 /confirm/ 收尾流程。
+    // 有任何前提不符（密碼題、自選座位、找不到 token、連續失敗）就改回畫面操作。
+
+    // 本次執行是否已放棄 API 模式、改走畫面操作
+    let apiFallbackToDom = false;
+    let apiFailCount = 0;
+    // 正在執行 API 流程的 runToken（null 代表沒有），綁定 runToken 避免舊流程結束時改到新流程的狀態
+    let apiFlowBusyToken = null;
+    // reserve 成功、等待跳轉確認頁期間不再重跑；逾時仍停在訂單頁就恢復
+    let apiNavigatingUntil = 0;
+    let lastApiConfigFetchAt = 0;
+    // 本輪執行已回報過的 token 來源（只記來源，不記內容）
+    let apiReportedTokenSource = "";
+
+    function resetApiFlowState() {
+        apiFallbackToDom = false;
+        apiFailCount = 0;
+        apiFlowBusyToken = null;
+        apiNavigatingUntil = 0;
+        lastApiConfigFetchAt = 0;
+        apiReportedTokenSource = "";
+    }
+
+    function isApiRunCurrent(runToken) {
+        return runToken === controller.state.runToken && !isStopped();
+    }
+
+    /**
+     * 流程仍有效：同一輪執行、未停止、仍停在原本的訂單頁
+     * （網址只要有任何變化，包含 query / hash，都視為離開訂單頁而中止）
+     */
+    function isApiRunAlive(runToken, orderUrl) {
+        return isApiRunCurrent(runToken) && window.location.href === orderUrl;
+    }
+
+    /** 可中斷的等待：流程停止或離開訂單頁時回傳 false */
+    async function apiSleep(ms, runToken, orderUrl) {
+        const endAt = Date.now() + Math.max(0, ms);
+        while (Date.now() < endAt) {
+            if (!isApiRunAlive(runToken, orderUrl)) return false;
+            await helper.delay(Math.min(100, Math.max(1, endAt - Date.now())));
+        }
+        return isApiRunAlive(runToken, orderUrl);
+    }
+
+    /** 改回畫面操作；舊一輪的流程不得改動新一輪的狀態 */
+    function apiFallback(reason, runToken) {
+        if (!isApiRunCurrent(runToken)) return;
+        apiFallbackToDom = true;
+        sendLogTicketplus(`API 直送改用畫面操作：${reason}`, "warn");
+    }
+
+    /** 記錄一次確定的失敗（不含網路錯誤、429、5xx 等暫時性錯誤） */
+    function apiCountFailure(reason, runToken) {
+        if (!isApiRunCurrent(runToken)) return;
+        apiFailCount += 1;
+        sendLogTicketplus(`API 直送失敗（${apiFailCount}/${API_MAX_FAIL_COUNT}）：${reason}`, "warn");
+        if (apiFailCount >= API_MAX_FAIL_COUNT) {
+            apiFallback(`連續失敗 ${API_MAX_FAIL_COUNT} 次`, runToken);
+        }
+    }
+
+    /**
+     * 伺服器回應的自由文字可能含會員編號、Email 等個資，寫進日誌前遮掉並限制長度
+     */
+    function maskApiText(text) {
+        return String(text ?? "")
+            .replace(/eyJ[\w-]+\.[\w-]+\.[\w-]+/g, "***")           // JWT
+            .replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "***")          // Email
+            .replace(/\b[a-z]+\.[A-Za-z0-9_-]{6,}/gi, "***")        // provider.memberId（例如 fetix.xxx）
+            .replace(/[A-Za-z0-9]{16,}/g, "***")                    // 長英數 id
+            .replace(/\d[\d\s-]{7,}\d/g, "***")                     // 長數字（含分隔符號）
+            .slice(0, 200);
+    }
+
+    function formatApiResult(data) {
+        const parts = [`errCode=${maskApiText(data?.errCode ?? "?")}`];
+        if (typeof data?.errMsg === "string" && data.errMsg) parts.push(maskApiText(data.errMsg));
+        if (typeof data?.errDetail === "string" && data.errDetail) parts.push(maskApiText(data.errDetail));
+        if (data?.waitSecond !== undefined) parts.push(`waitSecond=${Number(data.waitSecond)}`);
+        return parts.join("，");
+    }
+
+    function apiFormatTime(ms) {
+        return new Date(ms).toLocaleTimeString("zh-TW", { hour12: false });
+    }
+
+    // ── 登入 token ───────────────────────────────────────────────
+
+    /** 解開 JWT payload（base64url），失敗回傳 null */
+    function decodeJwtPayload(token) {
+        try {
+            const part = String(token).split(".")[1] ?? "";
+            const base64 = part.replace(/-/g, "+").replace(/_/g, "/");
+            const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
+            return JSON.parse(atob(padded));
+        } catch (_) {
+            return null;
+        }
+    }
+
+    // TicketPlus 會員 id 格式，例如 fetix.1688525116019321
+    const TICKETPLUS_MEMBER_ID_PATTERN = /^[a-z]+\.[\w.-]+$/i;
+    // 保留 30 秒緩衝，避免送出途中過期
+    const TOKEN_EXPIRE_BUFFER_SECONDS = 30;
+
+    /** 檢查 JWT 是否像 TicketPlus 的登入 token；回傳 payload、過期回傳 "expired"、不像回傳 null */
+    function inspectTicketplusJwt(token) {
+        const payload = decodeJwtPayload(token);
+        if (!payload || typeof payload.id !== "string" || !TICKETPLUS_MEMBER_ID_PATTERN.test(payload.id)) return null;
+        if (typeof payload.exp !== "number") return null;
+        if (payload.exp <= Date.now() / 1000 + TOKEN_EXPIRE_BUFFER_SECONDS) return "expired";
+        return payload;
+    }
+
+    /**
+     * 找出可用的 TicketPlus 登入 token
+     * 1. 以頁面 localStorage / sessionStorage 裡的 TicketPlus JWT 為主
+     *    （多個時取最早到期者，避免誤用壽命較長的 refresh token）
+     * 2. storage 找不到時，才用 MAIN world 攔截到、頁面實際送出的 authorization
+     * 3. 兩者都有但會員 id 不一致時不送單（攔截來源可被頁面腳本偽造）
+     * @returns {{token:string, source:string, expiredFound:boolean, mismatch:boolean}}
+     */
+    function ticketplusFindAccessToken() {
+        let expiredFound = false;
+        let stored = null;
+
+        const jwtPattern = /eyJ[\w-]+\.eyJ[\w-]+\.[\w-]+/g;
+        for (const storageName of ["localStorage", "sessionStorage"]) {
+            try {
+                const storage = window[storageName];
+                for (let i = 0; i < storage.length; i += 1) {
+                    const value = storage.getItem(storage.key(i)) ?? "";
+                    for (const token of value.match(jwtPattern) ?? []) {
+                        const payload = inspectTicketplusJwt(token);
+                        if (payload === "expired") expiredFound = true;
+                        if (!payload || payload === "expired") continue;
+                        if (!stored || payload.exp < stored.payload.exp) stored = { token, payload };
+                    }
+                }
+            } catch (_) {
+                // 無法存取 storage 時略過
+            }
+        }
+
+        let captured = null;
+        if (capturedAccessToken) {
+            const payload = inspectTicketplusJwt(capturedAccessToken);
+            if (payload === "expired") expiredFound = true;
+            if (payload && payload !== "expired") captured = { token: capturedAccessToken, payload };
+        }
+
+        if (stored && captured && stored.payload.id !== captured.payload.id) {
+            return { token: "", source: "", expiredFound, mismatch: true };
+        }
+        if (stored) return { token: stored.token, source: "頁面 storage", expiredFound, mismatch: false };
+        if (captured) return { token: captured.token, source: "頁面請求標頭", expiredFound, mismatch: false };
+        return { token: "", source: "", expiredFound, mismatch: false };
+    }
+
+    /**
+     * 每次送出前重新取得 token（預先排隊、waitSecond 等待期間 token 可能已更新或過期）
+     * 取不到時改回畫面操作並回傳空字串
+     */
+    function apiAcquireToken(runToken) {
+        // 請 MAIN world 重送已攔截到的 token（content script 晚於頁面請求注入時才需要）
+        window.dispatchEvent(new CustomEvent("__ticketplus_token_request"));
+        const { token, source, expiredFound, mismatch } = ticketplusFindAccessToken();
+        if (mismatch) {
+            apiFallback("登入資訊不一致，為避免用錯帳號送單", runToken);
+            return "";
+        }
+        if (!token) {
+            apiFallback(expiredFound ? "登入已過期，請重新登入 TicketPlus" : "找不到登入資訊，請先登入 TicketPlus", runToken);
+            return "";
+        }
+        if (source !== apiReportedTokenSource) {
+            apiReportedTokenSource = source;
+            sendLogTicketplus(`API 直送：登入資訊來源為${source}`, "info");
+        }
+        return token;
+    }
+
+    // ── 票區資料 ─────────────────────────────────────────────────
+
+    /**
+     * 重新抓取訂單頁打過的 config API，合併 product[] 與 ticketArea[]
+     * 與 ticketplusOrderAutoReloadComingSoon 相同，從 performance log 找網址；
+     * 只接受 https://apis.ticketplus.com.tw，避免頁面塞入假網址影響挑票
+     * @returns {Promise<{products:object[], areaMap:Map, failedCount:number, urlCount:number}>}
+     */
+    async function ticketplusApiFetchConfig() {
+        const urlMap = new Map();
+        for (const requestUrl of getPerformanceLog(API_URL_KEYWORD)) {
+            if (!requestUrl.includes("productId=") && !requestUrl.includes("ticketAreaId=")) continue;
+            try {
+                const url = new URL(requestUrl);
+                if (url.protocol !== "https:" || url.hostname !== "apis.ticketplus.com.tw") continue;
+                url.searchParams.delete("_");
+                urlMap.set(url.toString(), url);
+            } catch (_) {
+                // 網址格式不正確時略過
+            }
+        }
+
+        const productMap = new Map();
+        const areaMap = new Map();
+        let failedCount = 0;
+        await Promise.all(Array.from(urlMap.values()).map(async url => {
+            try {
+                url.searchParams.set("_", String(Date.now()));
+                const response = await fetch(url.toString(), {
+                    cache: "no-store",
+                    signal: AbortSignal.timeout(API_CONFIG_TIMEOUT_MS),
+                });
+                const data = await response.json();
+                for (const product of data?.result?.product ?? []) {
+                    if (product?.id) productMap.set(product.id, product);
+                }
+                for (const area of data?.result?.ticketArea ?? []) {
+                    if (area?.id) areaMap.set(area.id, area);
+                }
+            } catch (_) {
+                // 單一網址失敗不影響其他網址
+                failedCount += 1;
+            }
+        }));
+
+        return { products: Array.from(productMap.values()), areaMap, failedCount, urlCount: urlMap.size };
+    }
+
+    /** 關鍵字項目比對（項目內以半形空白分隔時為 AND），比照 ticketplusOrderExpansionAutoSelect */
+    function isAreaNameMatchKeywordItem(keywordItem, areaName) {
+        const normalizedName = formatKeywordString(areaName);
+        return keywordItem.split(" ")
+            .filter(keyword => keyword.length > 0)
+            .every(keyword => normalizedName.includes(formatKeywordString(keyword)));
+    }
+
+    /**
+     * 依設定挑出要送出的 product
+     * 略過：隱藏、鎖定、身障票、需序號/保護的票、狀態非 onsale/pending、
+     *      已開賣但剩餘張數不足、單筆限購小於購買張數
+     * 符合的票區中有已開賣的就只從已開賣的挑，避免為了等未開賣票區而錯過可買的
+     * @returns {object|null} {productId, areaName, status, saleStartAt, seatAssignment, userLimit}
+     */
+    function ticketplusApiPickProduct(config, data) {
+        const buyCount = config.buy_count;
+        const candidatesByArea = new Map();
+
+        for (const product of data.products) {
+            const area = data.areaMap.get(product.ticketAreaId);
+            const areaName = String(area?.ticketAreaName ?? "").trim();
+            if (!area || areaName.length === 0) continue;
+
+            if (product.hidden || area.hidden || product.lock || area.lock) continue;
+            if (product.isProtected || area.isProtected || product.serialKey) continue;
+            if (Number(product.disabilitiesType ?? 0) > 0) continue;
+            if (product.status !== "onsale" && product.status !== "pending") continue;
+
+            // 剩餘張數在 ticketArea.count（product.count 恆為 0），未開賣時不檢查
+            if (product.status === "onsale" && typeof area.count === "number" && area.count < buyCount) continue;
+
+            const purchaseLimit = Number(product.purchaseLimit ?? 0);
+            if (purchaseLimit > 0 && purchaseLimit < buyCount) continue;
+
+            if (isRowMatchKeyword(config.exclude_area, areaName)) continue;
+
+            const candidate = {
+                productId: product.id,
+                areaName,
+                status: product.status,
+                saleStartAt: Date.parse(product.saleStart ?? "") || 0,
+                seatAssignment: product.seatAssignment !== false,
+                userLimit: Number(product.userLimit ?? 0),
+                welfare: Number(product.welfare ?? 0),
+                areaSortedIndex: Number(area.sortedIndex ?? 0),
+                productSortedIndex: Number(product.sortedIndex ?? 0),
+            };
+
+            // 同一票區可能有多個一般 product（實測差在 welfare 0 / 20，用途不明），
+            // 每個票區只留一個：優先 welfare = 0（一般票），其次 sortedIndex 小者
+            const existing = candidatesByArea.get(product.ticketAreaId);
+            let isBetter = true;
+            if (existing) {
+                const candidateIsRegular = candidate.welfare === 0;
+                const existingIsRegular = existing.welfare === 0;
+                isBetter = candidateIsRegular !== existingIsRegular
+                    ? candidateIsRegular
+                    : candidate.productSortedIndex < existing.productSortedIndex;
+            }
+            if (isBetter) candidatesByArea.set(product.ticketAreaId, candidate);
+        }
+
+        const candidates = Array.from(candidatesByArea.values())
+            .sort((a, b) => (a.areaSortedIndex - b.areaSortedIndex) || (a.productSortedIndex - b.productSortedIndex));
+
+        let matched = [];
+        if (config.choose_area.length === 0) {
+            matched = candidates;
+        } else {
+            for (const keywordItem of config.choose_area) {
+                matched = candidates.filter(candidate => isAreaNameMatchKeywordItem(keywordItem, candidate.areaName));
+                if (matched.length > 0) break;
+            }
+            if (matched.length === 0 && config.area_fallback === "select_first" && candidates.length > 0) {
+                sendLogTicketplus("找不到符合條件的區域，改選可購買區域", "warn");
+                matched = candidates;
+            }
+        }
+
+        const onsaleMatched = matched.filter(candidate => candidate.status === "onsale");
+        if (onsaleMatched.length > 0) matched = onsaleMatched;
+
+        return getTargetItemFromMatchedList(matched, config.area_mode);
+    }
+
+    // ── enqueue / reserve ───────────────────────────────────────
+
+    /**
+     * 送出 TicketPlus API（逾時 API_REQUEST_TIMEOUT_MS，避免伺服器卡住時主迴圈跟著卡住）
+     * @param {boolean} withCookie enqueue 要帶 QUEUE / AWSALB cookie（伺服器回 Allow-Credentials）；
+     *                             reserve 的 CORS 沒有 Allow-Credentials，帶 cookie 會被瀏覽器擋下
+     * @returns {Promise<{httpStatus:number, data:object, transientError:string}>}
+     *          transientError 非空代表網路錯誤、逾時、429、5xx 或非 JSON 回應，可稍後重試
+     */
+    async function ticketplusApiPost(baseUrl, accessToken, body, withCookie) {
+        let response;
+        try {
+            response = await fetch(`${baseUrl}?_=${Date.now()}`, {
+                method: "POST",
+                credentials: withCookie ? "include" : "omit",
+                cache: "no-store",
+                signal: AbortSignal.timeout(API_REQUEST_TIMEOUT_MS),
+                headers: {
+                    "Accept": "application/json, text/plain, */*",
+                    "Content-Type": "application/json",
+                    "authorization": `Bearer ${accessToken}`,
+                },
+                body: JSON.stringify(body),
+            });
+        } catch (error) {
+            const reason = error?.name === "TimeoutError" ? "連線逾時" : `連線錯誤（${error?.name ?? "Error"}）`;
+            return { httpStatus: 0, data: {}, transientError: reason };
+        }
+
+        let data = null;
+        try {
+            data = await response.json();
+        } catch (_) {
+            data = null;
+        }
+
+        let transientError = "";
+        if (response.status === 429 || response.status >= 500) {
+            transientError = `HTTP ${response.status}`;
+        } else if (!data || typeof data !== "object") {
+            transientError = `HTTP ${response.status}，回應不是 JSON`;
+        }
+        return { httpStatus: response.status, data: data ?? {}, transientError };
+    }
+
+    /**
+     * 等到指定時間，期間只在開始與最後 10 秒播報
+     * @returns {Promise<boolean>} 被中斷回傳 false
+     */
+    async function apiWaitUntil(targetAt, label, runToken, orderUrl) {
+        if (Date.now() >= targetAt) return true;
+        sendLogTicketplus(`${label}：預計 ${apiFormatTime(targetAt)}`, "info");
+
+        let lastReportedSecond = -1;
+        while (Date.now() < targetAt) {
+            const remainMs = targetAt - Date.now();
+            const remainSecond = Math.ceil(remainMs / 1000);
+            if (remainSecond <= 10 && remainSecond !== lastReportedSecond) {
+                lastReportedSecond = remainSecond;
+                sendLogTicketplus(`${label}：倒數 ${remainSecond} 秒`, "info");
+            }
+            if (!(await apiSleep(Math.min(100, remainMs), runToken, orderUrl))) return false;
+        }
+        return true;
+    }
+
+    /**
+     * API 直送主流程（每次呼叫跑一輪：挑票區 → enqueue → reserve）
+     * 回傳後由主迴圈決定是否再呼叫；成功時會直接跳轉確認頁。
+     */
+    async function ticketplusApiFlow(config, runToken) {
+        const orderUrl = window.location.href;
+
+        if (document.querySelector(".exclusive-code")) {
+            apiFallback("此場次需要輸入密碼或回答驗證問題", runToken);
+            return;
+        }
+
+        if (!apiAcquireToken(runToken)) return;
+
+        // 節流：重新抓票區資料至少間隔 API_CONFIG_POLL_MIN_MS
+        const pollIntervalMs = Math.max(API_CONFIG_POLL_MIN_MS, config.reload_delay * 1000);
+        const waitMs = lastApiConfigFetchAt + pollIntervalMs - Date.now();
+        if (waitMs > 0 && !(await apiSleep(waitMs, runToken, orderUrl))) return;
+        lastApiConfigFetchAt = Date.now();
+
+        const data = await ticketplusApiFetchConfig();
+        if (!isApiRunAlive(runToken, orderUrl)) return;
+        if (data.products.length === 0) {
+            if (data.urlCount > 0 && data.failedCount === data.urlCount) {
+                sendLogTicketplus("API 直送：票區資料抓取失敗，稍後重試", "warn");
+            } else {
+                sendLogTicketplus("API 直送：尚未取得票區資料，等待頁面載入", "info");
+            }
+            return;
+        }
+
+        const target = ticketplusApiPickProduct(config, data);
+        if (!target) {
+            sendLogTicketplus("API 直送：目前沒有符合條件且可購買的票區，重新查詢", "warn");
+            return;
+        }
+        if (!target.seatAssignment) {
+            apiFallback(`「${target.areaName}」是自選座位`, runToken);
+            return;
+        }
+        if (target.userLimit > 0 && config.buy_count > target.userLimit) {
+            sendLogTicketplus(`購買張數 ${config.buy_count} 超過每人限購 ${target.userLimit} 張，送出後可能失敗`, "warn");
+        }
+
+        // 開賣時間：以 API 的 saleStart 為準，沒有才用 popup 設定
+        const saleAt = target.saleStartAt || config.sale_time_at || 0;
+        const isBeforeSale = () => saleAt > 0 && Date.now() < saleAt;
+
+        if (target.status === "pending") {
+            if (!saleAt) {
+                sendLogTicketplus(`「${target.areaName}」尚未開賣且查不到開賣時間，持續查詢`, "info");
+                return;
+            }
+            const enqueueAt = saleAt - config.pre_enqueue_seconds * 1000;
+            const label = config.pre_enqueue_seconds > 0
+                ? `「${target.areaName}」開賣前 ${config.pre_enqueue_seconds} 秒預先排隊`
+                : `「${target.areaName}」等待開賣後排隊`;
+
+            // 離排隊時間還很久時分段等待，每段結束後回主迴圈重新抓票區資料，
+            // 讓開賣時間調整、其他票區先開賣等變化能被反映
+            if (enqueueAt - Date.now() > API_PENDING_RECHECK_MS) {
+                sendLogTicketplus(`${label}：預計 ${apiFormatTime(enqueueAt)}`, "info");
+                await apiSleep(API_PENDING_RECHECK_MS, runToken, orderUrl);
+                return;
+            }
+            if (!(await apiWaitUntil(enqueueAt, label, runToken, orderUrl))) return;
+        }
+
+        const products = [{ productId: target.productId, count: config.buy_count }];
+        sendLogTicketplus(`API 直送：送出排隊「${target.areaName}」× ${config.buy_count}`, "info");
+
+        // ── 1. enqueue：137 依 waitSecond 再送，00 取得 uuid ──
+        let uuid = "";
+        let preSaleRejected = false;
+        let enqueueAttempt = 0;
+        while (!uuid) {
+            if (!isApiRunAlive(runToken, orderUrl)) return;
+            const accessToken = apiAcquireToken(runToken);
+            if (!accessToken) return;
+            enqueueAttempt += 1;
+
+            const { httpStatus, data: enqueueData, transientError } =
+                await ticketplusApiPost(API_ENQUEUE_URL, accessToken, { products }, true);
+            if (!isApiRunAlive(runToken, orderUrl)) return;
+
+            const beforeSaleLabel = isBeforeSale() ? `（開賣前 ${((saleAt - Date.now()) / 1000).toFixed(1)} 秒）` : "";
+            sendLogTicketplus(`enqueue 第 ${enqueueAttempt} 次回應${beforeSaleLabel}：HTTP ${httpStatus}，${formatApiResult(enqueueData)}`, "info");
+
+            if (httpStatus === 401 || httpStatus === 403) {
+                apiFallback("登入驗證失敗，請重新登入 TicketPlus", runToken);
+                return;
+            }
+
+            // 暫時性錯誤不計入失敗次數，退避後用同一個票區再送
+            if (transientError) {
+                sendLogTicketplus(`enqueue 暫時性錯誤（${transientError}），${API_FAIL_BACKOFF_MS / 1000} 秒後重試`, "warn");
+                if (!(await apiSleep(API_FAIL_BACKOFF_MS, runToken, orderUrl))) return;
+                continue;
+            }
+
+            if (enqueueData.errCode === API_ERR_OK && enqueueData.uuid) {
+                uuid = enqueueData.uuid;
+                break;
+            }
+
+            if (enqueueData.errCode === API_ERR_PENDING) {
+                const waitSecond = Math.max(1, Number(enqueueData.waitSecond) || 10);
+                if (!(await apiSleep(waitSecond * 1000, runToken, orderUrl))) return;
+                continue;
+            }
+
+            // 開賣前被拒：改成開賣當下再排隊（只做一次）
+            if (isBeforeSale() && !preSaleRejected) {
+                preSaleRejected = true;
+                sendLogTicketplus("開賣前排隊未被接受，改為開賣後再送出 enqueue", "warn");
+                if (!(await apiWaitUntil(saleAt, "等待開賣後重新排隊", runToken, orderUrl))) return;
+                continue;
+            }
+
+            apiCountFailure(`enqueue ${formatApiResult(enqueueData)}`, runToken);
+            await apiSleep(API_FAIL_BACKOFF_MS, runToken, orderUrl);
+            return;
+        }
+
+        // 拿到排隊序號代表 API 路徑可用，失敗次數歸零
+        if (isApiRunCurrent(runToken)) apiFailCount = 0;
+        sendLogTicketplus("API 直送：已取得排隊序號", "success");
+
+        // ── 2. reserve：開賣後才送；失敗時在時間窗內用同一個 uuid 重試 ──
+        if (isBeforeSale()) {
+            if (!(await apiWaitUntil(saleAt, "已取得排隊序號，等待開賣送出 reserve", runToken, orderUrl))) return;
+        }
+
+        const reserveDeadline = Date.now() + API_RESERVE_RETRY_WINDOW_MS;
+        let reserveAttempt = 0;
+        while (isApiRunAlive(runToken, orderUrl)) {
+            const accessToken = apiAcquireToken(runToken);
+            if (!accessToken) return;
+            reserveAttempt += 1;
+
+            const { httpStatus, data: reserveData, transientError } =
+                await ticketplusApiPost(API_RESERVE_URL, accessToken, { products, uuid }, false);
+
+            if (reserveData.errCode === API_ERR_OK) {
+                // 保留已成立：即使使用者剛好按下停止，仍跳轉確認頁讓使用者完成付款
+                apiNavigatingUntil = Date.now() + API_NAVIGATE_TIMEOUT_MS;
+                sendLogTicketplus(`reserve 成功：「${target.areaName}」× ${config.buy_count}，跳轉確認頁`, "success");
+                window.location.href = orderUrl.replace(/\/order\//i, "/confirm/");
+                return;
+            }
+
+            const transientLabel = transientError ? `（${transientError}）` : "";
+            sendLogTicketplus(`reserve 第 ${reserveAttempt} 次回應${transientLabel}：HTTP ${httpStatus}，${formatApiResult(reserveData)}`, "warn");
+
+            if (httpStatus === 401 || httpStatus === 403) {
+                apiFallback("登入驗證失敗，請重新登入 TicketPlus", runToken);
+                return;
+            }
+            if (Date.now() >= reserveDeadline) {
+                apiCountFailure("reserve 未成功，重新挑選票區並排隊", runToken);
+                await apiSleep(API_FAIL_BACKOFF_MS, runToken, orderUrl);
+                return;
+            }
+            if (!(await apiSleep(API_RESERVE_RETRY_INTERVAL_MS, runToken, orderUrl))) return;
+        }
+    }
+
     // ── 對話框（chrome_tixcraft.py:11161-11177）─────────────────────
 
     /** 實名制（activity）／未結帳訂單（order） */
@@ -1167,7 +1764,7 @@ if (window.__ticketplusLoaded) {
         }, ORDER_RESULT_WATCH_INTERVAL_MS);
     }
 
-    async function ticketplusMain(url, config) {
+    async function ticketplusMain(url, config, runToken) {
         const lowerUrl = url.toLowerCase();
         const segmentCount = url.split("/").length;
 
@@ -1199,12 +1796,34 @@ if (window.__ticketplusLoaded) {
                 ticketplusAcceptRealnameCard();
                 ticketplusAcceptOrderFail();
 
-                // Python 在啟用 chrome extension 時把這段交給擴充功能執行
-                if (config.auto_reload_coming_soon) {
-                    ticketplusOrderAutoReloadComingSoon(config);
-                }
+                if (config.api_mode && !apiFallbackToDom) {
+                    // API 直送模式：未開賣等待、排隊、保留都在 ticketplusApiFlow 內處理
+                    if (apiNavigatingUntil > 0 && Date.now() >= apiNavigatingUntil) {
+                        // 已保留成功卻沒跳走：繼續跑可能重複保留，因此停止流程交給使用者確認
+                        apiNavigatingUntil = 0;
+                        sendLogTicketplus("reserve 成功但沒有跳轉到確認頁，流程已停止，請手動確認訂單狀態", "error");
+                        sendEventTicketplus("STOPPED", { text: "請手動確認訂單" });
+                        controller.requestStop();
+                        await controller.storageSet({ ticketplus_isRunning: false });
+                        return;
+                    }
+                    if (apiFlowBusyToken === null && apiNavigatingUntil === 0) {
+                        apiFlowBusyToken = runToken;
+                        try {
+                            await ticketplusApiFlow(config, runToken);
+                        } finally {
+                            // 只解除自己這一輪的 busy，不能蓋掉新一輪流程設定的值
+                            if (apiFlowBusyToken === runToken) apiFlowBusyToken = null;
+                        }
+                    }
+                } else {
+                    // Python 在啟用 chrome extension 時把這段交給擴充功能執行
+                    if (config.auto_reload_coming_soon) {
+                        ticketplusOrderAutoReloadComingSoon(config);
+                    }
 
-                await ticketplusOrder(config, ticketplusDict);
+                    await ticketplusOrder(config, ticketplusDict);
+                }
             }
         } else {
             ticketplusDict.fail_list = [];
@@ -1300,11 +1919,12 @@ if (window.__ticketplusLoaded) {
         // 重新啟動時清掉上一輪的收尾狀態，否則同一個頁面實例按「開始」會直接空轉
         flowCompleted = false;
         ticketplusDict.is_popup_confirm = false;
+        resetApiFlowState();
 
         // 有設定開賣時間時，先倒數到啟動時間再開始搶票
         if (!(await waitUntilSaleStart(config, token))) return;
 
-        sendLogTicketplus("TicketPlus 搶票流程已啟動", "info");
+        sendLogTicketplus(config.api_mode ? "TicketPlus 搶票流程已啟動（API 直送模式）" : "TicketPlus 搶票流程已啟動", "info");
 
         while (token === controller.state.runToken && !isStopped()) {
             await helper.delay(50);
@@ -1312,7 +1932,7 @@ if (window.__ticketplusLoaded) {
             if (token !== controller.state.runToken || isStopped()) break;
 
             try {
-                await ticketplusMain(window.location.href, config);
+                await ticketplusMain(window.location.href, config, token);
             } catch (error) {
                 // 與 Python 每段都有 except 相同：單輪錯誤不得中斷主迴圈
                 sendLogTicketplus(`流程錯誤：${error.message}`, "error");

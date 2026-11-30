@@ -102,6 +102,10 @@ const PLATFORM_REINJECTION_RULES = [
       targetUrl: cfg.targetUrl ?? "",
       // 開賣排程時間（絕對毫秒時間戳），頁面重整後仍要繼續倒數
       scheduledStartAt: cfg.scheduledStartAt ?? 0,
+      // API 直送模式（enqueue → reserve）與開賣前預先排隊
+      apiMode: cfg.apiMode === true,
+      preEnqueueSeconds: cfg.preEnqueueSeconds ?? 12,
+      saleTimeAt: cfg.saleTimeAt ?? 0,
     }),
   },
   {
